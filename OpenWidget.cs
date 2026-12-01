@@ -23,8 +23,8 @@ using Microsoft.Win32;
 using System.Device.Location;
 using System.Management;
 
-[assembly: System.Reflection.AssemblyVersion("3.1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.1.2.0")]
 
 namespace OpenWidget
 {
@@ -3535,7 +3535,7 @@ namespace OpenWidget
 
     internal static class AppUpdater
     {
-        public const string CurrentVersion = "3.1.1";
+        public const string CurrentVersion = "3.1.2";
         public const string RepoOwner = "safeapricot";
         public const string RepoName = "openwidget-windows";
         public const string LatestRedirectUrl = "https://github.com/safeapricot/openwidget-windows/releases/latest";
