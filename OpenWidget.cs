@@ -23,6 +23,9 @@ using Microsoft.Win32;
 using System.Device.Location;
 using System.Management;
 
+[assembly: System.Reflection.AssemblyVersion("3.1.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.1.1.0")]
+
 namespace OpenWidget
 {
     // CoreAudio COM Interfaces for Native Windows Microphone Control
@@ -3530,6 +3533,485 @@ namespace OpenWidget
         }
     }
 
+    internal static class AppUpdater
+    {
+        public const string CurrentVersion = "3.1.1";
+        public const string RepoOwner = "safeapricot";
+        public const string RepoName = "openwidget-windows";
+        public const string LatestRedirectUrl = "https://github.com/safeapricot/openwidget-windows/releases/latest";
+        public const string ReleaseApiByTagFormat = "https://api.github.com/repos/safeapricot/openwidget-windows/releases/tags/{0}";
+        public const string DirectAssetDownloadFormat = "https://github.com/safeapricot/openwidget-windows/releases/download/{0}/OpenWidget.exe";
+        public const string ReleaseTagPageFormat = "https://github.com/safeapricot/openwidget-windows/releases/tag/{0}";
+
+        public class UpdateInfo
+        {
+            public string TagName;
+            public string VersionDisplay;
+            public string DownloadUrl;
+            public string ReleasePageUrl;
+            public long ExpectedSize;
+        }
+
+        public static string NormalizeVersion(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string s = raw.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                s = s.Substring(1);
+            }
+            int dashIdx = s.IndexOf('-');
+            if (dashIdx >= 0) s = s.Substring(0, dashIdx);
+            int plusIdx = s.IndexOf('+');
+            if (plusIdx >= 0) s = s.Substring(0, plusIdx);
+            return s.Trim();
+        }
+
+        private static bool TryParseVersionParts(string ver, out int[] parts)
+        {
+            parts = new int[4];
+            string clean = NormalizeVersion(ver);
+            if (string.IsNullOrEmpty(clean)) return false;
+            string[] tokens = clean.Split('.');
+            bool anyValid = false;
+            for (int i = 0; i < 4 && i < tokens.Length; i++)
+            {
+                int val;
+                if (int.TryParse(tokens[i].Trim(), out val) && val >= 0)
+                {
+                    parts[i] = val;
+                    anyValid = true;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+            return anyValid;
+        }
+
+        public static bool IsNewerVersion(string remoteTag, string currentVersion)
+        {
+            int[] remoteParts;
+            int[] curParts;
+            if (!TryParseVersionParts(remoteTag, out remoteParts)) return false;
+            if (!TryParseVersionParts(currentVersion, out curParts)) return false;
+
+            for (int i = 0; i < 4; i++)
+            {
+                if (remoteParts[i] > curParts[i]) return true;
+                if (remoteParts[i] < curParts[i]) return false;
+            }
+            return false;
+        }
+
+        public static bool TryValidatePeExecutable(string filePath, long expectedSize)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
+                FileInfo fi = new FileInfo(filePath);
+                if (fi.Length < 100 * 1024) return false;
+                if (expectedSize > 0 && fi.Length != expectedSize) return false;
+
+                using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (fs.Length < 0x40 + 4) return false;
+                    byte[] mz = new byte[2];
+                    if (fs.Read(mz, 0, 2) != 2 || mz[0] != 0x4D || mz[1] != 0x5A) return false;
+
+                    fs.Seek(0x3C, SeekOrigin.Begin);
+                    byte[] offBuf = new byte[4];
+                    if (fs.Read(offBuf, 0, 4) != 4) return false;
+                    int eLfanew = BitConverter.ToInt32(offBuf, 0);
+                    if (eLfanew < 0x40 || (long)eLfanew + 4 > fs.Length) return false;
+
+                    fs.Seek(eLfanew, SeekOrigin.Begin);
+                    byte[] pe = new byte[4];
+                    if (fs.Read(pe, 0, 4) != 4) return false;
+                    return pe[0] == 0x50 && pe[1] == 0x45 && pe[2] == 0x00 && pe[3] == 0x00;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool CanWriteToDirectory(string dirPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dirPath) || !Directory.Exists(dirPath)) return false;
+                string probe = System.IO.Path.Combine(dirPath, ".ow_upd_probe_" + Guid.NewGuid().ToString("N"));
+                using (FileStream fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.WriteByte(0x4F);
+                }
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool CanWriteToAppDirectory()
+        {
+            return CanWriteToDirectory(AppDomain.CurrentDomain.BaseDirectory);
+        }
+
+        private static bool IsTrustedReleaseDownloadUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            string prefix = "https://github.com/" + RepoOwner + "/" + RepoName + "/releases/download/";
+            return url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool TryParseReleaseAssetJson(string json, string fallbackTag, out UpdateInfo info)
+        {
+            info = null;
+            if (string.IsNullOrEmpty(json)) return false;
+
+            string tag = fallbackTag ?? "";
+            Match mTag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
+            if (mTag.Success) tag = mTag.Groups[1].Value;
+            if (string.IsNullOrEmpty(tag)) return false;
+
+            string htmlUrl = string.Format(ReleaseTagPageFormat, Uri.EscapeDataString(tag));
+            Match mHtml = Regex.Match(json, "\"html_url\"\\s*:\\s*\"(https:\\\\/\\\\/github\\.com[^\"]+|https://github\\.com[^\"]+)\"");
+            if (mHtml.Success)
+            {
+                string candidateHtml = mHtml.Groups[1].Value.Replace("\\/", "/");
+                if (candidateHtml.IndexOf("/releases/tag/", StringComparison.OrdinalIgnoreCase) >= 0)
+                    htmlUrl = candidateHtml;
+            }
+
+            int assetsIdx = json.IndexOf("\"assets\"", StringComparison.Ordinal);
+            if (assetsIdx < 0) return false;
+            int arrStart = json.IndexOf('[', assetsIdx);
+            if (arrStart < 0) return false;
+
+            string assetBlock = null;
+            bool inStr = false;
+            bool esc = false;
+            int objDepth = 0;
+            int curStart = -1;
+            for (int i = arrStart + 1; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (inStr)
+                {
+                    if (esc) { esc = false; continue; }
+                    if (c == '\\') { esc = true; continue; }
+                    if (c == '"') { inStr = false; }
+                    continue;
+                }
+                if (c == '"') { inStr = true; continue; }
+                if (c == ']' && objDepth == 0) break;
+                if (c == '{')
+                {
+                    if (objDepth == 0) curStart = i;
+                    objDepth++;
+                }
+                else if (c == '}')
+                {
+                    objDepth--;
+                    if (objDepth == 0 && curStart >= 0)
+                    {
+                        string candidate = json.Substring(curStart, i - curStart + 1);
+                        if (Regex.IsMatch(candidate, "\"name\"\\s*:\\s*\"OpenWidget\\.exe\""))
+                        {
+                            assetBlock = candidate;
+                            break;
+                        }
+                        curStart = -1;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(assetBlock)) return false;
+
+            Match mDl = Regex.Match(assetBlock, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+            if (!mDl.Success) return false;
+            string dlUrl = mDl.Groups[1].Value.Replace("\\/", "/");
+            if (!IsTrustedReleaseDownloadUrl(dlUrl)) return false;
+
+            long size = 0;
+            Match mSize = Regex.Match(assetBlock, "\"size\"\\s*:\\s*(\\d+)");
+            if (mSize.Success) long.TryParse(mSize.Groups[1].Value, out size);
+
+            info = new UpdateInfo
+            {
+                TagName = tag,
+                VersionDisplay = NormalizeVersion(tag),
+                DownloadUrl = dlUrl,
+                ReleasePageUrl = htmlUrl,
+                ExpectedSize = size
+            };
+            return true;
+        }
+
+        public static UpdateInfo CheckForUpdate(string overrideCurrentVersion)
+        {
+            string curVer = string.IsNullOrEmpty(overrideCurrentVersion) ? CurrentVersion : overrideCurrentVersion;
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+
+                string location = null;
+                HttpWebRequest headReq = (HttpWebRequest)WebRequest.Create(LatestRedirectUrl);
+                headReq.Method = "HEAD";
+                headReq.AllowAutoRedirect = false;
+                headReq.Timeout = 10000;
+                headReq.ReadWriteTimeout = 10000;
+                headReq.UserAgent = "OpenWidget-Updater/" + CurrentVersion;
+
+                try
+                {
+                    using (HttpWebResponse resp = (HttpWebResponse)headReq.GetResponse())
+                    {
+                        location = resp.Headers["Location"];
+                    }
+                }
+                catch (WebException wex)
+                {
+                    if (wex.Response != null)
+                    {
+                        location = wex.Response.Headers["Location"];
+                        wex.Response.Close();
+                    }
+                }
+
+                if (string.IsNullOrEmpty(location)) return null;
+                Match mTag = Regex.Match(location, "/releases/tag/([^/?#]+)");
+                if (!mTag.Success) return null;
+
+                string tag = Uri.UnescapeDataString(mTag.Groups[1].Value.Trim());
+                if (!IsNewerVersion(tag, curVer)) return null;
+
+                try
+                {
+                    string apiUrl = string.Format(ReleaseApiByTagFormat, Uri.EscapeDataString(tag));
+                    HttpWebRequest apiReq = (HttpWebRequest)WebRequest.Create(apiUrl);
+                    apiReq.Method = "GET";
+                    apiReq.Accept = "application/vnd.github+json";
+                    apiReq.Timeout = 10000;
+                    apiReq.ReadWriteTimeout = 10000;
+                    apiReq.UserAgent = "OpenWidget-Updater/" + CurrentVersion;
+                    using (HttpWebResponse apiResp = (HttpWebResponse)apiReq.GetResponse())
+                    using (StreamReader sr = new StreamReader(apiResp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string json = sr.ReadToEnd();
+                        UpdateInfo parsed;
+                        if (TryParseReleaseAssetJson(json, tag, out parsed))
+                        {
+                            return parsed;
+                        }
+                    }
+                }
+                catch { }
+
+                return new UpdateInfo
+                {
+                    TagName = tag,
+                    VersionDisplay = NormalizeVersion(tag),
+                    DownloadUrl = string.Format(DirectAssetDownloadFormat, Uri.EscapeDataString(tag)),
+                    ReleasePageUrl = string.Format(ReleaseTagPageFormat, Uri.EscapeDataString(tag)),
+                    ExpectedSize = 0
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static string DownloadAndVerifyUpdate(UpdateInfo info, string targetDir, Action<int> onProgress)
+        {
+            if (info == null || !IsTrustedReleaseDownloadUrl(info.DownloadUrl) || string.IsNullOrEmpty(targetDir))
+                return null;
+
+            string dlPath = System.IO.Path.Combine(targetDir, "OpenWidget.exe.download");
+            string newPath = System.IO.Path.Combine(targetDir, "OpenWidget.exe.new");
+
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+                if (File.Exists(dlPath)) File.Delete(dlPath);
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(info.DownloadUrl);
+                req.Method = "GET";
+                req.AllowAutoRedirect = true;
+                req.Timeout = 20000;
+                req.ReadWriteTimeout = 30000;
+                req.UserAgent = "OpenWidget-Updater/" + CurrentVersion;
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream inStream = resp.GetResponseStream())
+                using (FileStream outStream = new FileStream(dlPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    long totalBytes = resp.ContentLength > 0 ? resp.ContentLength : info.ExpectedSize;
+                    byte[] buffer = new byte[16384];
+                    long received = 0;
+                    int lastPct = -1;
+                    int read;
+                    while ((read = inStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        outStream.Write(buffer, 0, read);
+                        received += read;
+                        if (onProgress != null && totalBytes > 0)
+                        {
+                            int pct = (int)Math.Min(100, (received * 100L) / totalBytes);
+                            if (pct != lastPct)
+                            {
+                                lastPct = pct;
+                                try { onProgress(pct); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                if (!TryValidatePeExecutable(dlPath, info.ExpectedSize))
+                {
+                    try { if (File.Exists(dlPath)) File.Delete(dlPath); } catch { }
+                    return null;
+                }
+
+                if (File.Exists(newPath)) File.Delete(newPath);
+                File.Move(dlPath, newPath);
+                return newPath;
+            }
+            catch
+            {
+                try { if (File.Exists(dlPath)) File.Delete(dlPath); } catch { }
+                return null;
+            }
+        }
+
+        public static void CleanupOldUpdateArtifacts()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string[] staleNames = { "OpenWidget.exe.old", "OpenWidget.exe.new", "OpenWidget.exe.download" };
+            bool needRetry = false;
+            foreach (string name in staleNames)
+            {
+                try
+                {
+                    string p = System.IO.Path.Combine(baseDir, name);
+                    if (File.Exists(p)) File.Delete(p);
+                }
+                catch
+                {
+                    if (name == "OpenWidget.exe.old") needRetry = true;
+                }
+            }
+            if (needRetry)
+            {
+                Task.Run(async () =>
+                {
+                    await Task.Delay(1500);
+                    try
+                    {
+                        string oldPath = System.IO.Path.Combine(baseDir, "OpenWidget.exe.old");
+                        if (File.Exists(oldPath)) File.Delete(oldPath);
+                    }
+                    catch { }
+                });
+            }
+        }
+
+        private static string EscapeBatchValue(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return "";
+            return value.Replace("%", "%%");
+        }
+
+        public static bool LaunchUpdaterAndSwap(string newExePath, out string errorMsg)
+        {
+            errorMsg = "";
+            try
+            {
+                if (string.IsNullOrEmpty(newExePath) || !File.Exists(newExePath))
+                {
+                    errorMsg = "Update payload missing";
+                    return false;
+                }
+
+                Process cur = Process.GetCurrentProcess();
+                string currentExe = cur.MainModule.FileName;
+                string oldExe = currentExe + ".old";
+                int pid = cur.Id;
+
+                string scriptPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "OpenWidget_Update_" + pid + ".cmd");
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("@echo off");
+                sb.AppendLine("chcp 65001 >nul");
+                sb.AppendLine("setlocal EnableExtensions");
+                sb.AppendLine("set \"PID=" + pid + "\"");
+                sb.AppendLine("set \"TARGET=" + EscapeBatchValue(currentExe) + "\"");
+                sb.AppendLine("set \"NEWEXE=" + EscapeBatchValue(newExePath) + "\"");
+                sb.AppendLine("set \"OLDEXE=" + EscapeBatchValue(oldExe) + "\"");
+                sb.AppendLine("set /a WAITCOUNT=0");
+                sb.AppendLine(":waitloop");
+                sb.AppendLine("tasklist /FI \"PID eq %PID%\" /FO CSV /NH 2>nul | findstr /C:\"\\\"%PID%\\\"\" >nul");
+                sb.AppendLine("if errorlevel 1 goto swapped");
+                sb.AppendLine("set /a WAITCOUNT+=1");
+                sb.AppendLine("if %WAITCOUNT% GEQ 30 goto swapped");
+                sb.AppendLine("ping -n 2 127.0.0.1 >nul");
+                sb.AppendLine("goto waitloop");
+                sb.AppendLine(":swapped");
+                sb.AppendLine("ping -n 2 127.0.0.1 >nul");
+                sb.AppendLine("if exist \"%OLDEXE%\" del /f /q \"%OLDEXE%\" >nul 2>&1");
+                sb.AppendLine("set /a MOVETRY=0");
+                sb.AppendLine(":moveold");
+                sb.AppendLine("move /y \"%TARGET%\" \"%OLDEXE%\" >nul 2>&1");
+                sb.AppendLine("if exist \"%TARGET%\" (");
+                sb.AppendLine("  set /a MOVETRY+=1");
+                sb.AppendLine("  if %MOVETRY% GEQ 10 goto abortold");
+                sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
+                sb.AppendLine("  goto moveold");
+                sb.AppendLine(")");
+                sb.AppendLine("set /a NEWTRY=0");
+                sb.AppendLine(":movenew");
+                sb.AppendLine("move /y \"%NEWEXE%\" \"%TARGET%\" >nul 2>&1");
+                sb.AppendLine("if not exist \"%TARGET%\" (");
+                sb.AppendLine("  set /a NEWTRY+=1");
+                sb.AppendLine("  if %NEWTRY% GEQ 10 goto rollback");
+                sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
+                sb.AppendLine("  goto movenew");
+                sb.AppendLine(")");
+                sb.AppendLine("start \"\" \"%TARGET%\" --updated");
+                sb.AppendLine("(goto) 2>nul & del /f /q \"%~f0\"");
+                sb.AppendLine(":rollback");
+                sb.AppendLine("if exist \"%OLDEXE%\" move /y \"%OLDEXE%\" \"%TARGET%\" >nul 2>&1");
+                sb.AppendLine("if exist \"%NEWEXE%\" del /f /q \"%NEWEXE%\" >nul 2>&1");
+                sb.AppendLine("if exist \"%TARGET%\" start \"\" \"%TARGET%\"");
+                sb.AppendLine("(goto) 2>nul & del /f /q \"%~f0\"");
+                sb.AppendLine(":abortold");
+                sb.AppendLine("if exist \"%NEWEXE%\" del /f /q \"%NEWEXE%\" >nul 2>&1");
+                sb.AppendLine("if exist \"%TARGET%\" start \"\" \"%TARGET%\"");
+                sb.AppendLine("(goto) 2>nul & del /f /q \"%~f0\"");
+
+                File.WriteAllText(scriptPath, sb.ToString(), new UTF8Encoding(false));
+
+                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + scriptPath + "\"")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                Process.Start(psi);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = ex.Message;
+                return false;
+            }
+        }
+    }
+
     public class Program
     {
         [DllImport("user32.dll")]
@@ -3621,13 +4103,18 @@ namespace OpenWidget
             try { SetProcessDpiAwareness(2); }
             catch { try { SetProcessDPIAware(); } catch { } }
 
+            AppUpdater.CleanupOldUpdateArtifacts();
+
             bool forceSetup = false;
+            bool isUpdatedLaunch = false;
             if (args != null)
             {
                 foreach (string a in args)
                 {
                     if (a.Equals("--setup", StringComparison.OrdinalIgnoreCase) || a.Equals("/setup", StringComparison.OrdinalIgnoreCase))
                         forceSetup = true;
+                    else if (a.Equals("--updated", StringComparison.OrdinalIgnoreCase))
+                        isUpdatedLaunch = true;
                 }
             }
 
@@ -3644,14 +4131,24 @@ namespace OpenWidget
                 }
             }
 
-            bool createdNew;
-            using (Mutex mutex = new Mutex(true, "OpenWidget_Public_Edition_Mutex", out createdNew))
+            bool createdNew = false;
+            Mutex mutex = new Mutex(true, "OpenWidget_Public_Edition_Mutex", out createdNew);
+            if (!createdNew && isUpdatedLaunch)
+            {
+                for (int retry = 0; retry < 25 && !createdNew; retry++)
+                {
+                    mutex.Dispose();
+                    Thread.Sleep(200);
+                    mutex = new Mutex(true, "OpenWidget_Public_Edition_Mutex", out createdNew);
+                }
+            }
+            using (mutex)
             {
                 if (!createdNew)
                 {
                     return;
                 }
-                MainWindow win = new MainWindow();
+                MainWindow win = new MainWindow(isUpdatedLaunch);
                 app.Run(win);
             }
         }
@@ -4931,6 +5428,12 @@ namespace OpenWidget
         private Button btnSettingsHeader;
         private Button btnMicHeader;
         private TextBlock txtMicHeaderIcon;
+        private Button btnUpdateHeader;
+        private TextBlock txtUpdateHeaderIcon;
+        private AppUpdater.UpdateInfo pendingUpdateInfo;
+        private bool isUpdateInProgress = false;
+        private bool showPostUpdateToast = false;
+        private DispatcherTimer updateCheckTimer;
 
         // Weather UI & Unit State
         private bool useFahrenheit = false;
@@ -5304,8 +5807,13 @@ namespace OpenWidget
             public string RawCustomLine;
         }
 
-        public MainWindow()
+        public MainWindow() : this(false)
         {
+        }
+
+        public MainWindow(bool justUpdated)
+        {
+            showPostUpdateToast = justUpdated;
             settingsFilePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.cfg");
             LoadSettings();
             DetectUserHardwareNames();
@@ -5980,6 +6488,20 @@ namespace OpenWidget
                         await Task.Delay(2500);
                         TrimProcessMemory();
                     });
+                    if (showPostUpdateToast)
+                    {
+                        showPostUpdateToast = false;
+                        Task.Run(async () =>
+                        {
+                            await Task.Delay(1200);
+                            try { ShowToast(string.Format(L("OpenWidget v{0} sürümüne güncellendi!", "Updated to OpenWidget v{0}!"), AppUpdater.CurrentVersion)); } catch { }
+                        });
+                    }
+                    Task.Run(async () =>
+                    {
+                        await Task.Delay(15000);
+                        CheckForAppUpdateAsync();
+                    });
                 }), DispatcherPriority.Loaded);
 
                 if (displaySettingsChangedHandler == null)
@@ -6476,9 +6998,10 @@ namespace OpenWidget
 
             StackPanel rootStack = new StackPanel();
 
-            // 1. TOP HEADER (Clock + Date + Uptime + Icon-Only Mic + Icon-Only Lock + Settings)
+            // 1. TOP HEADER (Clock + Date + Uptime + Conditional Update + Icon-Only Mic + Icon-Only Lock + Settings)
             Grid headerGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -6495,13 +7018,23 @@ namespace OpenWidget
             Grid.SetColumn(txtClockAndUptime, 0);
             headerGrid.Children.Add(txtClockAndUptime);
 
+            btnUpdateHeader = CreateStyledIconButton("#163326", "#34D399", L("Güncelleme mevcut — Yeniden başlat", "Update available — Click to restart"));
+            btnUpdateHeader.Margin = new Thickness(4, 0, 2, 0);
+            btnUpdateHeader.Padding = new Thickness(6, 3, 6, 3);
+            btnUpdateHeader.Visibility = Visibility.Collapsed;
+            txtUpdateHeaderIcon = new TextBlock { Text = "↻", FontSize = 11.5, FontWeight = FontWeights.Bold, Foreground = HexBrush("#6EE7B7"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            btnUpdateHeader.Content = txtUpdateHeaderIcon;
+            btnUpdateHeader.Click += (s, e) => OnUpdateHeaderClick();
+            Grid.SetColumn(btnUpdateHeader, 1);
+            headerGrid.Children.Add(btnUpdateHeader);
+
             btnMicHeader = CreateStyledIconButton("#26201D", "Transparent", L("Mikrofonu Sustur / Aç (Ctrl+Shift+M)", "Mute / Unmute Microphone (Ctrl+Shift+M)"));
-            btnMicHeader.Margin = new Thickness(4, 0, 4, 0);
+            btnMicHeader.Margin = new Thickness(2, 0, 4, 0);
             btnMicHeader.Padding = new Thickness(7, 3, 7, 3);
             txtMicHeaderIcon = new TextBlock { Text = "🎙", FontSize = 11.5, Foreground = HexBrush("#FAF6F2"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
             btnMicHeader.Content = txtMicHeaderIcon;
             btnMicHeader.Click += (s, e) => ToggleMicrophoneMute();
-            Grid.SetColumn(btnMicHeader, 1);
+            Grid.SetColumn(btnMicHeader, 2);
             headerGrid.Children.Add(btnMicHeader);
 
             btnLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Sabit Mod (Taşınabilir ve Boyutlandırılabilir Modu Açmak İçin Tıklayın)", "Locked Mode (Click to Enable Draggable & Resizable Mode)"));
@@ -6509,14 +7042,14 @@ namespace OpenWidget
             btnLockDrag.Margin = new Thickness(0, 0, 4, 0);
             btnLockDrag.Content = new TextBlock { Text = "📌", FontSize = 11.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
             btnLockDrag.Click += (s, e) => ToggleDraggableMode();
-            Grid.SetColumn(btnLockDrag, 2);
+            Grid.SetColumn(btnLockDrag, 3);
             headerGrid.Children.Add(btnLockDrag);
 
             btnSettingsHeader = CreateStyledIconButton("#26201D", "Transparent", L("Widget Ayarları (Dil, Konum, Tema Rengi & Opaklık)", "Widget Settings (Language, Location, Theme & Opacity)"));
             btnSettingsHeader.Padding = new Thickness(7, 3, 7, 3);
             btnSettingsHeader.Content = new TextBlock { Text = "⚙", FontSize = 11.5, Foreground = HexBrush("#C7B9AE") };
             btnSettingsHeader.Click += (s, e) => OpenSettingsWindow();
-            Grid.SetColumn(btnSettingsHeader, 3);
+            Grid.SetColumn(btnSettingsHeader, 4);
             headerGrid.Children.Add(btnSettingsHeader);
 
             rootStack.Children.Add(headerGrid);
@@ -7720,6 +8253,7 @@ namespace OpenWidget
                 if (txtClipboardSectionTitle != null) txtClipboardSectionTitle.Text = L("Pano Geçmişi", "Clipboard History");
                 if (btnClearClip != null) btnClearClip.ToolTip = L("Pano geçmişini temizle", "Clear clipboard history");
                 if (btnSettingsHeader != null) btnSettingsHeader.ToolTip = L("Widget Ayarları (Dil, Konum, Tema & Düzen)", "Widget Settings (Language, Location, Theme & Layout)");
+                UpdateHeaderUpdateButtonUi();
 
                 if (trayMuteItem != null) trayMuteItem.Text = L("🎙 Mikrofonu Sustur / Aç (Sol Tık)", "🎙 Mute / Unmute Microphone (Left Click)");
                 if (traySettingsItem != null) traySettingsItem.Text = L("⚙ Widget Ayarları (Dil, Konum, Tema & Düzen)...", "⚙ Widget Settings (Language, Location, Theme & Layout)...");
@@ -10025,8 +10559,150 @@ namespace OpenWidget
             };
             weatherTimer.Start();
 
+            updateCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+            updateCheckTimer.Tick += (s, e) => Task.Run(() => CheckForAppUpdateAsync());
+            updateCheckTimer.Start();
+
             UpdateClockAndUptime();
             Dispatcher.BeginInvoke(new Action(() => UpdateTelemetryFast()), DispatcherPriority.Background);
+        }
+
+        private void CheckForAppUpdateAsync()
+        {
+            AppUpdater.UpdateInfo info = AppUpdater.CheckForUpdate(null);
+            if (info != null)
+            {
+                pendingUpdateInfo = info;
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() => UpdateHeaderUpdateButtonUi()));
+                }
+                catch { }
+            }
+        }
+
+        private void UpdateHeaderUpdateButtonUi()
+        {
+            if (btnUpdateHeader == null) return;
+            if (pendingUpdateInfo == null)
+            {
+                btnUpdateHeader.Visibility = Visibility.Collapsed;
+                return;
+            }
+            btnUpdateHeader.Visibility = Visibility.Visible;
+            if (isUpdateInProgress)
+            {
+                btnUpdateHeader.ToolTip = string.Format(
+                    L("v{0} indiriliyor...", "Downloading v{0}..."),
+                    pendingUpdateInfo.VersionDisplay);
+            }
+            else
+            {
+                btnUpdateHeader.ToolTip = string.Format(
+                    L("Yeni sürüm mevcut (v{0}) — Güncellemek ve yeniden başlatmak için tıklayın", "Update available (v{0}) — Click to update & restart"),
+                    pendingUpdateInfo.VersionDisplay);
+            }
+        }
+
+        private void OpenUrlSafe(string url)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(url))
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+            }
+            catch { }
+        }
+
+        private void ResetUpdateHeaderButtonToAvailable(AppUpdater.UpdateInfo target)
+        {
+            isUpdateInProgress = false;
+            if (txtUpdateHeaderIcon != null)
+            {
+                txtUpdateHeaderIcon.FontSize = 11.5;
+                txtUpdateHeaderIcon.Text = "↻";
+            }
+            if (btnUpdateHeader != null)
+            {
+                btnUpdateHeader.IsEnabled = true;
+            }
+            UpdateHeaderUpdateButtonUi();
+        }
+
+        private void OnUpdateHeaderClick()
+        {
+            if (isUpdateInProgress || pendingUpdateInfo == null) return;
+            AppUpdater.UpdateInfo target = pendingUpdateInfo;
+
+            if (!AppUpdater.CanWriteToAppDirectory())
+            {
+                ShowToast(L("Klasöre yazma izni yok — GitHub sayfası açılıyor...", "No folder write permission — Opening GitHub release..."));
+                OpenUrlSafe(target.ReleasePageUrl);
+                return;
+            }
+
+            isUpdateInProgress = true;
+            if (btnUpdateHeader != null) btnUpdateHeader.IsEnabled = false;
+            if (txtUpdateHeaderIcon != null)
+            {
+                txtUpdateHeaderIcon.FontSize = 11.5;
+                txtUpdateHeaderIcon.Text = "⬇";
+            }
+            UpdateHeaderUpdateButtonUi();
+            ShowToast(string.Format(L("v{0} indiriliyor...", "Downloading v{0}..."), target.VersionDisplay));
+
+            Task.Run(() =>
+            {
+                string newExePath = AppUpdater.DownloadAndVerifyUpdate(target, AppDomain.CurrentDomain.BaseDirectory, pct =>
+                {
+                    try
+                    {
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            if (isUpdateInProgress && txtUpdateHeaderIcon != null)
+                            {
+                                txtUpdateHeaderIcon.FontSize = 9.5;
+                                txtUpdateHeaderIcon.Text = pct + "%";
+                            }
+                        }));
+                    }
+                    catch { }
+                });
+
+                try
+                {
+                    Dispatcher.BeginInvoke(new Action(() =>
+                    {
+                        if (string.IsNullOrEmpty(newExePath))
+                        {
+                            ResetUpdateHeaderButtonToAvailable(target);
+                            ShowToast(L("Otomatik güncelleme başarısız — GitHub sayfası açılıyor", "Auto-update failed — Opening GitHub release page"));
+                            OpenUrlSafe(target.ReleasePageUrl);
+                            return;
+                        }
+
+                        ShowToast(L("Güncelleniyor, yeniden başlatılıyor...", "Updating & restarting..."));
+                        try { SaveTimerActivityData(); } catch { }
+                        try { SaveSettings(); } catch { }
+
+                        string err;
+                        if (AppUpdater.LaunchUpdaterAndSwap(newExePath, out err))
+                        {
+                            Application.Current.Shutdown();
+                        }
+                        else
+                        {
+                            try { if (File.Exists(newExePath)) File.Delete(newExePath); } catch { }
+                            ResetUpdateHeaderButtonToAvailable(target);
+                            ShowToast(L("Otomatik güncelleme başarısız — GitHub sayfası açılıyor", "Auto-update failed — Opening GitHub release page"));
+                            OpenUrlSafe(target.ReleasePageUrl);
+                        }
+                    }));
+                }
+                catch { }
+            });
         }
 
         private void UpdateClockAndUptime()
