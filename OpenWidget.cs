@@ -636,7 +636,7 @@ namespace OpenWidget
             finally { Marshal.Release(box); }
         }
 
-        public static bool TryReadWgiGamepadBattery(bool xinputIsWiredType1, out int pct, out bool isCharging)
+        public static bool TryReadWgiGamepadBattery(byte xinputBatteryType, out int pct, out bool isCharging)
         {
             pct = 0;
             isCharging = false;
@@ -692,7 +692,7 @@ namespace OpenWidget
                                     finally { Marshal.Release(pRaw); }
                                 }
 
-                                if (vid == 0x413D && pid == 0x2131) continue;
+                                if ((vid == 0x413D && pid == 0x2131) || (vid == 0x1A34 && pid == 0xF517)) continue;
 
                                 IntPtr pBatInfo;
                                 if (Marshal.QueryInterface(item, ref batInfoIid, out pBatInfo) < 0 || pBatInfo == IntPtr.Zero)
@@ -713,11 +713,18 @@ namespace OpenWidget
                                         int? rem = WgiReadBoxedInt(report, 9);
                                         if (!full.HasValue || full.Value <= 0 || !rem.HasValue || rem.Value < 0) continue;
 
-                                        // Reject xusb22.sys dummy 1000/1000 Discharging placeholder on USB/2.4GHz receivers
-                                        if (status == 1 && full.Value == 1000 && rem.Value == 1000) continue;
-                                        if (xinputIsWiredType1 && status != 3) continue;
+                                        if (full.Value == 1000)
+                                        {
+                                            // xusb22.sys (BatteryType=1 -> 1000/1000) and xinputhid.sys (BatteryType=0 -> 100/1000 on 3rd-party 045E:02FD BT pads)
+                                            // report synthetic Full=1000 placeholders unless XInput confirms real Alkaline(2)/NiMH(3) battery packets or active GIP Charging(3).
+                                            if (status != 3 && xinputBatteryType != 2 && xinputBatteryType != 3) continue;
+                                        }
+                                        else
+                                        {
+                                            if (xinputBatteryType == 1 && status != 3) continue;
+                                        }
 
-                                        if (status == 3 || (!xinputIsWiredType1 && (status == 1 || status == 2)))
+                                        if (status == 3 || status == 1 || status == 2)
                                         {
                                             pct = Math.Max(1, Math.Min(100, (int)Math.Round(100.0 * rem.Value / full.Value)));
                                             isCharging = (status == 3);
@@ -743,38 +750,64 @@ namespace OpenWidget
             return false;
         }
 
-        private static bool IsKnownWirelessGamepadReceiver(List<HidCollectionInfo> colls)
+        private static string DetectActiveGamepadTransport(List<HidCollectionInfo> colls)
         {
-            if (colls == null) return false;
+            if (colls == null) return "";
+            HashSet<ushort> activePadVids = new HashSet<ushort>();
+
+            // Pass 1: Active Bluetooth gamepad interface takes priority over an idle plugged-in 2.4GHz USB dongle
+            for (int i = 0; i < colls.Count; i++)
+            {
+                HidCollectionInfo c = colls[i];
+                if (c.UsagePage == 0x0001 && (c.Usage == 0x0005 || c.Usage == 0x0004))
+                {
+                    string lp = (c.Path ?? "").ToLowerInvariant();
+                    if (lp.IndexOf("{00001124-", StringComparison.Ordinal) >= 0 ||
+                        lp.IndexOf("{00001812-", StringComparison.Ordinal) >= 0 ||
+                        lp.IndexOf("bthenum", StringComparison.Ordinal) >= 0 ||
+                        lp.IndexOf("bthle", StringComparison.Ordinal) >= 0)
+                    {
+                        return "Bluetooth";
+                    }
+                    activePadVids.Add(c.Vid);
+                }
+            }
+
+            // Pass 2: Active 2.4GHz USB gamepad receiver
             for (int i = 0; i < colls.Count; i++)
             {
                 HidCollectionInfo c = colls[i];
                 if ((c.Vid == 0x413D && c.Pid == 0x2131) ||
-                    (c.Vid == 0x1A34 && c.Pid == 0xF517) ||
-                    c.Vid == 0x2345 || c.Vid == 0x2DC8 || c.Vid == 0x3537 || c.Vid == 0x2F24 ||
                     (c.Vid == 0x045E && (c.Pid == 0x0719 || c.Pid == 0x0291 || c.Pid == 0x02FE || c.Pid == 0x02E6 || c.Pid == 0x0B12)))
                 {
-                    return true;
+                    return "2.4GHz";
                 }
-
+                if (activePadVids.Contains(c.Vid) &&
+                    (c.Vid == 0x2345 || c.Vid == 0x2DC8 || c.Vid == 0x3537 || c.Vid == 0x2F24 || (c.Vid == 0x1A34 && c.Pid == 0xF517)))
+                {
+                    return "2.4GHz";
+                }
+                if (!activePadVids.Contains(c.Vid)) continue;
                 if (c.Vid == 0x3554 || c.Vid == 0x373B || c.Vid == 0x03F0 || c.Vid == 0x0951 ||
                     c.Vid == 0x046D || c.Vid == 0x1532 || c.Vid == 0x1B1C || c.Vid == 0x1038)
                     continue;
 
                 if ((c.UsagePage == 0x0001 && (c.Usage == 0x0005 || c.Usage == 0x0004)) || c.UsagePage >= 0xFF00)
                 {
-                    string combined = (ReadUsbManufacturerName(c.Path) + " " + ReadUsbProductName(c.Path, "")).ToLowerInvariant();
+                    string prod = ReadUsbProductName(c.Path, "");
+                    string combined = (ReadUsbManufacturerName(c.Path) + " " + prod).ToLowerInvariant();
+                    if (combined.Contains("receiver update")) continue;
                     if (combined.Contains("zhixu") || combined.Contains("2.4g") || combined.Contains("receiver") ||
                         combined.Contains("dongle") || combined.Contains("easysmx") || combined.Contains("8bitdo") ||
                         combined.Contains("gamesir") || combined.Contains("flydigi") || combined.Contains("machenike") ||
                         combined.Contains("fantech") || combined.Contains("gulikit") || combined.Contains("thunderobot") ||
                         combined.Contains("secuzi"))
                     {
-                        return true;
+                        return "2.4GHz";
                     }
                 }
             }
-            return false;
+            return "";
         }
 
         private static void PollSonyGamepadsHid(
@@ -819,7 +852,7 @@ namespace OpenWidget
                             int raw = b & 0x0F;
                             if (st == 0x00) { pct = Math.Min(100, raw * 10 + 5); charging = false; }
                             else if (st == 0x01) { pct = Math.Min(100, raw * 10 + 5); charging = true; }
-                            else if (st == 0x02) { pct = 100; charging = true; }
+                            else if (st == 0x02) { pct = 100; charging = false; }
                         }
                     }
                     else if (isDs4)
@@ -843,8 +876,16 @@ namespace OpenWidget
                             int raw = b & 0x0F;
                             if (cable)
                             {
-                                pct = raw >= 10 ? 100 : Math.Min(100, raw * 10);
-                                charging = (raw <= 10);
+                                if (raw <= 10)
+                                {
+                                    pct = Math.Max(5, Math.Min(100, raw * 10));
+                                    charging = true;
+                                }
+                                else if (raw == 11)
+                                {
+                                    pct = 100;
+                                    charging = false;
+                                }
                             }
                             else
                             {
@@ -871,6 +912,69 @@ namespace OpenWidget
                                 Icon = "🎮",
                                 Name = cleanName,
                                 Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto),
+                                PctText = isEn ? (pct + "%") : ("%" + pct),
+                                BarPct = pct,
+                                HasBatteryPct = true,
+                                IsCharging = charging
+                            });
+                            addedNames.Add(cleanName);
+                        }
+                    }
+                }
+                finally { CloseHandle(h); }
+            }
+        }
+
+        private static void PollSwitchGamepadsHid(
+            List<HidCollectionInfo> colls,
+            bool isEn,
+            HashSet<uint> claimedVidPids,
+            Action<ushort, ushort, Guid> claimDev,
+            HashSet<string> addedNames,
+            List<WirelessDeviceReading> results)
+        {
+            if (colls == null) return;
+            foreach (HidCollectionInfo c in colls)
+            {
+                if (c.Vid != 0x057E || c.Pid != 0x2009) continue;
+                if (c.UsagePage != 0x0001 || (c.Usage != 0x0005 && c.Usage != 0x0004) || c.InLen < 12) continue;
+                if (claimedVidPids.Contains(((uint)c.Vid << 16) | c.Pid)) continue;
+
+                IntPtr h = CreateFile(c.Path, 0x80000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                if (h == IntPtr.Zero || h == new IntPtr(-1)) continue;
+                try
+                {
+                    byte[] rx;
+                    if (!OverlappedHidReadSingle(h, c.InLen, out rx, 70) || rx == null || rx.Length < 12) continue;
+                    if (rx[0] != 0x30 && rx[0] != 0x21 && rx[0] != 0x31) continue;
+
+                    int nib = (rx[2] >> 4) & 0x0F;
+                    bool charging = (nib & 0x01) != 0;
+                    int lvl = nib >> 1;
+                    int pct = 0;
+                    if (lvl >= 4) pct = 100;
+                    else if (lvl == 3) pct = 70;
+                    else if (lvl == 2) pct = 35;
+                    else if (lvl == 1) pct = 10;
+                    else if (lvl == 0 && charging) pct = 10;
+
+                    if (pct > 0 && pct <= 100)
+                    {
+                        claimDev(c.Vid, c.Pid, c.ContainerId);
+                        string cleanName = ReadUsbProductName(c.Path, "Switch Pro Controller");
+                        if (string.IsNullOrEmpty(cleanName) || cleanName.Equals("Pro Controller", StringComparison.OrdinalIgnoreCase))
+                            cleanName = "Switch Pro Controller";
+                        if (!addedNames.Contains(cleanName))
+                        {
+                            string lp = (c.Path ?? "").ToLowerInvariant();
+                            bool isBt = lp.IndexOf("bthenum", StringComparison.Ordinal) >= 0 || lp.IndexOf("{00001124-", StringComparison.Ordinal) >= 0;
+                            string typeLabel = isEn ? "Controller" : "Kumanda";
+                            results.Add(new WirelessDeviceReading
+                            {
+                                IdKey = "HID_057E_2009",
+                                Icon = "🎮",
+                                Name = cleanName,
+                                Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + (isBt ? "Bluetooth" : "USB")),
                                 PctText = isEn ? (pct + "%") : ("%" + pct),
                                 BarPct = pct,
                                 HasBatteryPct = true,
@@ -2413,7 +2517,7 @@ namespace OpenWidget
 
         private static bool IsGenericHidBatteryUsage(ushort page, ushort usage)
         {
-            return (page == 0x06 && usage == 0x20) || (page == 0x85 && usage == 0x65);
+            return (page == 0x06 && usage == 0x20) || (page == 0x85 && (usage == 0x65 || usage == 0x66));
         }
 
         public static List<WirelessDeviceReading> ScanActiveWirelessDevices(bool isEn, Dictionary<string, int> lastKnownPcts, Dictionary<string, string> lastKnownHz)
@@ -2785,6 +2889,9 @@ namespace OpenWidget
             // 1H. Sony DualSense / DualShock 4 Wireless Controllers (VID 054C via USB/BT HID)
             try { PollSonyGamepadsHid(colls, isEn, claimedVidPids, claimDev, addedNames, results); } catch { }
 
+            // 1I. Nintendo Switch Pro Controller (VID 057E PID 2009 via BT/USB HID)
+            try { PollSwitchGamepadsHid(colls, isEn, claimedVidPids, claimDev, addedNames, results); } catch { }
+
             // 2. Scan Windows Native PnP / Bluetooth / BLE / Dongle Battery Devices (generic.cpp PollBluetooth logic)
             try
             {
@@ -2873,10 +2980,10 @@ namespace OpenWidget
                                 }
                             }
 
-                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref batKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1)
+                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref batKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1 && (propType == 3 || propType == 7))
                             {
-                                int pct = propBuf[0];
-                                if (pct > 0 && pct <= 100)
+                                int pct = (propType == 7 && reqSize >= 4) ? (int)BitConverter.ToUInt32(propBuf, 0) : (int)propBuf[0];
+                                if (pct >= 1 && pct <= 100)
                                 {
                                     uint cmStatus = 0, cmProblem = 0;
                                     bool cmOk = false;
@@ -2970,7 +3077,7 @@ namespace OpenWidget
                             {
                                 int dummyPct;
                                 bool wgiChg;
-                                if (TryReadWgiGamepadBattery(false, out dummyPct, out wgiChg) && wgiChg)
+                                if (TryReadWgiGamepadBattery(0, out dummyPct, out wgiChg) && wgiChg)
                                     btCharging = true;
                             }
 
@@ -3009,7 +3116,7 @@ namespace OpenWidget
                     uint k = vpKey(c.Vid, c.Pid);
                     if (claimedVidPids.Contains(k) || digitizers.Contains(k)) continue;
                     if (c.ContainerId != Guid.Empty && claimedContainers.Contains(c.ContainerId)) continue;
-                    if (c.UsagePage == 0x84 || c.UsagePage == 0x85) continue; // Skip UPS / power supplies
+                    if (c.UsagePage == 0x84) continue; // Skip UPS power supplies (0x85 Battery System allowed)
                     if (c.NumFeatureValueCaps == 0 && c.NumInputValueCaps == 0) continue;
 
                     IntPtr h = CreateFile(c.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
@@ -3034,7 +3141,18 @@ namespace OpenWidget
 
                                 for (int i = 0; i < nCaps && pct < 0; i++)
                                 {
-                                    ushort u = (vc[i].IsRange != 0) ? vc[i].UsageMin : vc[i].UsageMin;
+                                    ushort u = 0;
+                                    if (vc[i].IsRange != 0)
+                                    {
+                                        if (vc[i].UsagePage == 0x06 && 0x20 >= vc[i].UsageMin && 0x20 <= vc[i].UsageMax) u = 0x20;
+                                        else if (vc[i].UsagePage == 0x85 && 0x65 >= vc[i].UsageMin && 0x65 <= vc[i].UsageMax) u = 0x65;
+                                        else if (vc[i].UsagePage == 0x85 && 0x66 >= vc[i].UsageMin && 0x66 <= vc[i].UsageMax) u = 0x66;
+                                        else continue;
+                                    }
+                                    else
+                                    {
+                                        u = vc[i].UsageMin;
+                                    }
                                     if (!IsGenericHidBatteryUsage(vc[i].UsagePage, u)) continue;
 
                                     byte[] buf = new byte[rLen];
@@ -3045,9 +3163,14 @@ namespace OpenWidget
                                     uint rawVal;
                                     if (HidP_GetUsageValue(rType, vc[i].UsagePage, vc[i].LinkCollection, u, out rawVal, pp, buf, rLen) != 0x00110000) continue;
 
-                                    if (c.Vid == 0x05AC && rawVal <= 100)
+                                    if (c.Vid == 0x05AC || (vc[i].LogicalMin == 0 && vc[i].LogicalMax == 100) || (vc[i].UsagePage == 0x85 && rawVal <= 100))
                                     {
-                                        pct = (int)rawVal;
+                                        pct = (rawVal <= 100) ? (int)rawVal : -1;
+                                    }
+                                    else if (vc[i].UsagePage == 0x06 && u == 0x20 && (vc[i].LogicalMax == 255 || vc[i].LogicalMax == -1 || vc[i].LogicalMax <= vc[i].LogicalMin))
+                                    {
+                                        if (rawVal >= 1 && rawVal <= 100) pct = (int)rawVal;
+                                        else if (rawVal > 100 && rawVal <= 255) pct = (int)Math.Round((rawVal * 100.0) / 255.0);
                                     }
                                     else if (vc[i].LogicalMax > vc[i].LogicalMin)
                                     {
@@ -3061,7 +3184,7 @@ namespace OpenWidget
 
                                     if (pct >= 0)
                                     {
-                                        bool chg = false, full = false, ac = false, dis = false;
+                                        bool chg = false, ac = false, dis = false;
                                         uint maxU = HidP_MaxUsageListLength(rType, 0x85, pp);
                                         if (maxU > 0)
                                         {
@@ -3073,7 +3196,6 @@ namespace OpenWidget
                                                 {
                                                     if (on[ui] == 0x44) chg = true;
                                                     else if (on[ui] == 0x45) dis = true;
-                                                    else if (on[ui] == 0x46) full = true;
                                                     else if (on[ui] == 0xD0) ac = true;
                                                 }
                                             }
@@ -3082,17 +3204,16 @@ namespace OpenWidget
                                         {
                                             if (vc[vi].UsagePage != 0x85) continue;
                                             ushort vu = vc[vi].UsageMin;
-                                            if (vu != 0x44 && vu != 0x45 && vu != 0x46 && vu != 0xD0) continue;
+                                            if (vu != 0x44 && vu != 0x45 && vu != 0xD0) continue;
                                             uint vVal;
                                             if (HidP_GetUsageValue(rType, 0x85, vc[vi].LinkCollection, vu, out vVal, pp, buf, rLen) == 0x00110000 && vVal != 0)
                                             {
                                                 if (vu == 0x44) chg = true;
                                                 else if (vu == 0x45) dis = true;
-                                                else if (vu == 0x46) full = true;
                                                 else if (vu == 0xD0) ac = true;
                                             }
                                         }
-                                        charging = chg || full || (ac && !dis);
+                                        charging = chg || (ac && !dis);
                                     }
                                 }
                                 if (pct >= 0) break;
@@ -3108,12 +3229,18 @@ namespace OpenWidget
                                 {
                                     string icon, typeLabel;
                                     ClassifyDeviceTypeAndIcon(cleanName, "", isEn, out icon, out typeLabel);
+                                    string lp = (c.Path ?? "").ToLowerInvariant();
+                                    string proto = (lp.IndexOf("{00001812-", StringComparison.Ordinal) >= 0 ||
+                                                    lp.IndexOf("{00001124-", StringComparison.Ordinal) >= 0 ||
+                                                    lp.IndexOf("bthenum", StringComparison.Ordinal) >= 0 ||
+                                                    lp.IndexOf("bthle", StringComparison.Ordinal) >= 0)
+                                        ? "Bluetooth" : "2.4GHz";
                                     results.Add(new WirelessDeviceReading
                                     {
                                         IdKey = string.Format("HID_{0:X4}_{1:X4}", c.Vid, c.Pid),
                                         Icon = icon,
                                         Name = cleanName,
-                                        Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • 2.4GHz"),
+                                        Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto),
                                         PctText = isEn ? (pct + "%") : ("%" + pct),
                                         BarPct = pct,
                                         IsCharging = charging
@@ -3155,21 +3282,23 @@ namespace OpenWidget
                             padConnected = true;
                             XINPUT_BATTERY_INFORMATION bat;
                             bool gotBat = (XInputGetBatteryInformation(i, 0, out bat) == 0);
-                            bool isType1 = (!gotBat || bat.BatteryType == 1);
+                            byte batType = gotBat ? bat.BatteryType : (byte)0;
+                            string padTrans = DetectActiveGamepadTransport(colls);
 
                             int wgiPct;
                             bool wgiChg;
-                            if (TryReadWgiGamepadBattery(isType1, out wgiPct, out wgiChg))
+                            if (TryReadWgiGamepadBattery(batType, out wgiPct, out wgiChg))
                             {
                                 padHasBatteryPct = true;
                                 padBarPct = wgiPct;
                                 padCharging = wgiChg;
                                 padPctText = isEn ? (wgiPct + "%") : ("%" + wgiPct);
+                                string transText = (padTrans == "Bluetooth") ? "Bluetooth" : (isEn ? "Wireless" : "Kablosuz");
                                 padDetail = wgiChg
                                     ? (isEn ? "Controller • ⚡ Charging" : "Kumanda • ⚡ Şarjda")
-                                    : (isEn ? "Controller • Wireless" : "Kumanda • Kablosuz");
+                                    : ((isEn ? "Controller • " : "Kumanda • ") + transText);
                             }
-                            else if (gotBat && (bat.BatteryType == 2 || bat.BatteryType == 3))
+                            else if (gotBat && (batType == 2 || batType == 3))
                             {
                                 padHasBatteryPct = true;
                                 padCharging = false;
@@ -3180,15 +3309,19 @@ namespace OpenWidget
                             }
                             else
                             {
-                                // XInput BATTERY_TYPE_WIRED (1) or DISCONNECTED (0): 2.4GHz USB XInput dongles impersonate wired Xbox 360 pads without real battery telemetry
+                                // XInput BATTERY_TYPE_WIRED (1) or DISCONNECTED (0): 2.4GHz dongles & 3rd-party BT 045E:02FD clones do not report battery %
                                 padHasBatteryPct = false;
                                 padBarPct = 0;
                                 padCharging = false;
                                 padPctText = isEn ? "Active" : "Açık";
-                                bool is24g = IsKnownWirelessGamepadReceiver(colls);
-                                padDetail = is24g
-                                    ? (isEn ? "Controller • 2.4GHz" : "Kumanda • 2.4GHz")
-                                    : (isType1 ? (isEn ? "Controller • USB / 2.4GHz" : "Kumanda • USB / 2.4GHz") : (isEn ? "Controller • Connected" : "Kumanda • Bağlı"));
+                                if (padTrans == "Bluetooth")
+                                    padDetail = isEn ? "Controller • Bluetooth" : "Kumanda • Bluetooth";
+                                else if (padTrans == "2.4GHz")
+                                    padDetail = isEn ? "Controller • 2.4GHz" : "Kumanda • 2.4GHz";
+                                else
+                                    padDetail = (batType == 1)
+                                        ? (isEn ? "Controller • USB / 2.4GHz" : "Kumanda • USB / 2.4GHz")
+                                        : (isEn ? "Controller • Connected" : "Kumanda • Bağlı");
                             }
                             break;
                         }
@@ -10176,7 +10309,7 @@ namespace OpenWidget
                         ui.Detail.Text = dev.Detail;
                         ui.Detail.ToolTip = dev.HasBatteryPct
                             ? dev.Detail
-                            : (dev.Detail + (en ? " — Receiver does not report battery % to Windows (connect via Bluetooth for battery %)" : " — Alıcı Windows'a pil yüzdesi iletmiyor (pil yüzdesi için Bluetooth ile bağlayın)"));
+                            : (dev.Detail + (en ? " — This controller/connection does not report battery % to Windows" : " — Bu kumanda/bağlantı Windows'a pil yüzdesi iletmiyor"));
                         ui.Pct.Text = dev.PctText;
                         ui.Pct.Foreground = statusBrush;
                         ui.Fill.Background = statusBrush;
