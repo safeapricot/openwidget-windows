@@ -23,8 +23,8 @@ using Microsoft.Win32;
 using System.Device.Location;
 using System.Management;
 
-[assembly: System.Reflection.AssemblyVersion("3.1.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("3.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.2.0.0")]
 
 namespace OpenWidget
 {
@@ -3535,7 +3535,7 @@ namespace OpenWidget
 
     internal static class AppUpdater
     {
-        public const string CurrentVersion = "3.1.2";
+        public const string CurrentVersion = "3.2";
         public const string RepoOwner = "safeapricot";
         public const string RepoName = "openwidget-windows";
         public const string LatestRedirectUrl = "https://github.com/safeapricot/openwidget-windows/releases/latest";
@@ -5270,6 +5270,9 @@ namespace OpenWidget
         private static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
+        private const uint SPI_GETDESKWALLPAPER = 0x0073;
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private const uint STILL_ACTIVE = 259;
@@ -5333,6 +5336,7 @@ namespace OpenWidget
         private IntPtr cachedMainHwnd = IntPtr.Zero;
         private IntPtr cachedCalHwnd = IntPtr.Zero;
         private IntPtr cachedTimerHwnd = IntPtr.Zero;
+        private IntPtr cachedTodoHwnd = IntPtr.Zero;
         private IntPtr lastVerifiedFgHwnd = IntPtr.Zero;
         private readonly StringBuilder fgClassBuilder = new StringBuilder(64);
         private DispatcherTimer saveSettingsDebounceTimer;
@@ -5696,6 +5700,44 @@ namespace OpenWidget
         private Window dailyJournalWindow;
         private Action refreshTimerSettingsPreviewAction;
         private Action refreshTimerDetailedViewAction;
+
+        // Standalone Smart To-Do List Widget & History
+        private int todoWidgetMode = 0; // 0 = Smart Auto (when active tasks exist), 1 = Always On, 2 = Off
+        private string todoColorUrgentHex = "#EF4444";
+        private string todoColorNormalHex = "#22C55E";
+        private string todoColorSomedayHex = "#38BDF8";
+        private double savedTodoLeft = double.NaN;
+        private double savedTodoTop = double.NaN;
+        private double savedTodoWidth = 296.0;
+        private double savedTodoHeight = 220.0;
+        private bool isTodoWindowInitialized = false;
+        private bool todoUserResizedHeight = false;
+        private Window todoWindow;
+        private WindowChrome todoWindowChrome;
+        private Border todoOuterBorder;
+        private Border todoResizeGrip;
+        private TextBlock txtTodoCountBadge;
+        private Button btnTodoLockDrag;
+        private ScrollViewer todoListScroll;
+        private StackPanel todoListPanel;
+        private Window todoEditorWindow;
+        private Action refreshTodoEditorAction;
+        private Popup timerQuickAddPopup;
+        private System.Windows.Forms.ToolStripMenuItem trayTodoItem;
+        private string todoDataFilePath;
+        private string lastSavedTodoPayload = null;
+        private readonly List<TodoItem> todoItems = new List<TodoItem>();
+        private readonly Dictionary<DateTime, List<TodoItem>> completedTodosByDate = new Dictionary<DateTime, List<TodoItem>>();
+
+        private class TodoItem
+        {
+            public string Id;
+            public string Text;
+            public int Priority; // 0 = Urgent, 1 = To-Do, 2 = Someday
+            public long CreatedTicks; // DateTime.UtcNow.Ticks (FIFO within same priority)
+            public bool IsCompleted;
+            public long CompletedTicks; // DateTime.UtcNow.Ticks (0 if active)
+        }
 
         private static readonly HashSet<string> ExcludedNonGameExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -6181,6 +6223,48 @@ namespace OpenWidget
                             {
                                 timerGameColorHex = v;
                             }
+                            else if (k == "TodoWidgetMode")
+                            {
+                                int tm;
+                                if (int.TryParse(v, out tm))
+                                    todoWidgetMode = Math.Max(0, Math.Min(2, tm));
+                            }
+                            else if (k == "TodoWidth")
+                            {
+                                double tdw;
+                                if (double.TryParse(v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tdw))
+                                    savedTodoWidth = Math.Max(240, Math.Min(560, tdw));
+                            }
+                            else if (k == "TodoHeight")
+                            {
+                                double tdh;
+                                if (double.TryParse(v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tdh))
+                                    savedTodoHeight = Math.Max(114, Math.Min(680, tdh));
+                            }
+                            else if (k == "TodoLeft")
+                            {
+                                double tdl;
+                                if (double.TryParse(v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tdl))
+                                    savedTodoLeft = tdl;
+                            }
+                            else if (k == "TodoTop")
+                            {
+                                double tdt;
+                                if (double.TryParse(v, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tdt))
+                                    savedTodoTop = tdt;
+                            }
+                            else if (k == "TodoColorUrgent" && v.StartsWith("#") && (v.Length == 7 || v.Length == 9))
+                            {
+                                todoColorUrgentHex = v;
+                            }
+                            else if (k == "TodoColorNormal" && v.StartsWith("#") && (v.Length == 7 || v.Length == 9))
+                            {
+                                todoColorNormalHex = v;
+                            }
+                            else if (k == "TodoColorSomeday" && v.StartsWith("#") && (v.Length == 7 || v.Length == 9))
+                            {
+                                todoColorSomedayHex = v;
+                            }
                         }
                     }
                 }
@@ -6244,6 +6328,16 @@ namespace OpenWidget
                 sb.AppendLine("TimerStudyColor=" + timerStudyColorHex);
                 sb.AppendLine("TimerWorkColor=" + timerWorkColorHex);
                 sb.AppendLine("TimerGameColor=" + timerGameColorHex);
+                sb.AppendLine("TodoWidgetMode=" + todoWidgetMode);
+                sb.AppendLine("TodoWidth=" + savedTodoWidth.ToString("0", System.Globalization.CultureInfo.InvariantCulture));
+                sb.AppendLine("TodoHeight=" + savedTodoHeight.ToString("0", System.Globalization.CultureInfo.InvariantCulture));
+                if (!double.IsNaN(savedTodoLeft))
+                    sb.AppendLine("TodoLeft=" + savedTodoLeft.ToString("0", System.Globalization.CultureInfo.InvariantCulture));
+                if (!double.IsNaN(savedTodoTop))
+                    sb.AppendLine("TodoTop=" + savedTodoTop.ToString("0", System.Globalization.CultureInfo.InvariantCulture));
+                sb.AppendLine("TodoColorUrgent=" + todoColorUrgentHex);
+                sb.AppendLine("TodoColorNormal=" + todoColorNormalHex);
+                sb.AppendLine("TodoColorSomeday=" + todoColorSomedayHex);
                 WriteAllTextAtomic(settingsFilePath, sb.ToString(), new UTF8Encoding(false));
             }
             catch { }
@@ -6481,6 +6575,7 @@ namespace OpenWidget
                     {
                         if (showCalendarWidget) InitializeCalendarWidget();
                         if (showTimerWidget) InitializeTimerWidget();
+                        InitializeTodoWidget();
                         if (showTaskbarDevices) InitializeTaskbarDevicesOverlay();
                     }), DispatcherPriority.ApplicationIdle);
                     Task.Run(async () =>
@@ -6544,6 +6639,12 @@ namespace OpenWidget
                     savedTimerLeft = timerWindow.Left;
                     savedTimerTop = timerWindow.Top;
                 }
+                if (todoWindow != null && isTodoWindowInitialized && todoWindow.Visibility == Visibility.Visible && IsPositionWithinVirtualDesktop(todoWindow.Left, todoWindow.Top, todoWindow.ActualWidth, todoWindow.ActualHeight))
+                {
+                    savedTodoLeft = todoWindow.Left;
+                    savedTodoTop = todoWindow.Top;
+                }
+                SaveTodoItems();
                 SaveTimerActivityData();
                 SaveSettings();
                 try
@@ -6557,6 +6658,16 @@ namespace OpenWidget
                     {
                         timerWindow.Close();
                         timerWindow = null;
+                    }
+                    if (todoWindow != null)
+                    {
+                        todoWindow.Close();
+                        todoWindow = null;
+                    }
+                    if (todoEditorWindow != null)
+                    {
+                        todoEditorWindow.Close();
+                        todoEditorWindow = null;
                     }
                     if (taskbarDevicesWindow != null)
                     {
@@ -6686,6 +6797,10 @@ namespace OpenWidget
                     ? (cachedTimerHwnd != IntPtr.Zero ? cachedTimerHwnd : (cachedTimerHwnd = new WindowInteropHelper(timerWindow).Handle))
                     : IntPtr.Zero;
 
+                IntPtr todoHwnd = (todoWindow != null && todoWindow.Visibility == Visibility.Visible)
+                    ? (cachedTodoHwnd != IntPtr.Zero ? cachedTodoHwnd : (cachedTodoHwnd = new WindowInteropHelper(todoWindow).Handle))
+                    : IntPtr.Zero;
+
                 IntPtr fg = GetForegroundWindow();
                 if (fg != IntPtr.Zero)
                 {
@@ -6706,9 +6821,11 @@ namespace OpenWidget
                                 SetWindowPos(calHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                             if (timerHwnd != IntPtr.Zero)
                                 SetWindowPos(timerHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            if (todoHwnd != IntPtr.Zero)
+                                SetWindowPos(todoHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                         }
                     }
-                    else if (fg != hwnd && fg != calHwnd && fg != timerHwnd && cls != "Shell_TrayWnd" && cls != "NotifyIconOverflowWindow")
+                    else if (fg != hwnd && fg != calHwnd && fg != timerHwnd && fg != todoHwnd && cls != "Shell_TrayWnd" && cls != "NotifyIconOverflowWindow")
                     {
                         if (isShowDesktopActive)
                         {
@@ -6716,12 +6833,14 @@ namespace OpenWidget
                             SendWidgetToDesktopBottom(hwnd);
                             if (calHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(calHwnd);
                             if (timerHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(timerHwnd);
+                            if (todoHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(todoHwnd);
                         }
                         else
                         {
                             if (IsWindowAbove(hwnd, fg)) SendWidgetToDesktopBottom(hwnd);
                             if (calHwnd != IntPtr.Zero && IsWindowAbove(calHwnd, fg)) SendWidgetToDesktopBottom(calHwnd);
                             if (timerHwnd != IntPtr.Zero && IsWindowAbove(timerHwnd, fg)) SendWidgetToDesktopBottom(timerHwnd);
+                            if (todoHwnd != IntPtr.Zero && IsWindowAbove(todoHwnd, fg)) SendWidgetToDesktopBottom(todoHwnd);
                         }
                         lastVerifiedFgHwnd = fg;
                     }
@@ -6863,6 +6982,168 @@ namespace OpenWidget
             return Color.FromArgb(alpha, r, g, b);
         }
 
+        private string GetCurrentDesktopWallpaperPath()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder(520);
+                if (SystemParametersInfo(SPI_GETDESKWALLPAPER, (uint)sb.Capacity, sb, 0))
+                {
+                    string wp = sb.ToString().TrimEnd('\0').Trim();
+                    if (!string.IsNullOrEmpty(wp) && File.Exists(wp)) return wp;
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", false))
+                {
+                    if (key != null)
+                    {
+                        string wp = key.GetValue("WallPaper") as string;
+                        if (!string.IsNullOrEmpty(wp) && File.Exists(wp.Trim())) return wp.Trim();
+                    }
+                }
+            }
+            catch { }
+
+            try
+            {
+                string transcoded = System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"Microsoft\Windows\Themes\TranscodedWallpaper");
+                if (File.Exists(transcoded)) return transcoded;
+            }
+            catch { }
+
+            return null;
+        }
+
+        private string ExtractAccentHexFromWallpaper(string imagePath)
+        {
+            if (string.IsNullOrEmpty(imagePath) || !File.Exists(imagePath)) return null;
+            try
+            {
+                byte[] imgBytes = File.ReadAllBytes(imagePath);
+                if (imgBytes == null || imgBytes.Length == 0) return null;
+
+                using (MemoryStream ms = new MemoryStream(imgBytes))
+                using (System.Drawing.Bitmap orig = new System.Drawing.Bitmap(ms))
+                using (System.Drawing.Bitmap thumb = new System.Drawing.Bitmap(48, 48, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(thumb))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
+                        g.DrawImage(orig, 0, 0, 48, 48);
+                    }
+
+                    const int numBins = 24;
+                    double[] binWeight = new double[numBins];
+                    double[] binR = new double[numBins];
+                    double[] binG = new double[numBins];
+                    double[] binB = new double[numBins];
+
+                    double fallbackR = 0, fallbackG = 0, fallbackB = 0, fallbackWeight = 0;
+
+                    for (int y = 0; y < 48; y++)
+                    {
+                        for (int x = 0; x < 48; x++)
+                        {
+                            System.Drawing.Color px = thumb.GetPixel(x, y);
+                            if (px.A < 128) continue;
+
+                            double h, s, v;
+                            RgbToHsv(px.R, px.G, px.B, out h, out s, out v);
+
+                            // Fallback accumulator for very desaturated wallpapers
+                            if (v >= 0.16 && v <= 0.92 && s >= 0.05)
+                            {
+                                double fw = s + 0.05;
+                                fallbackR += px.R * fw;
+                                fallbackG += px.G * fw;
+                                fallbackB += px.B * fw;
+                                fallbackWeight += fw;
+                            }
+
+                            // Skip near-black, near-white, and dull grays
+                            if (v < 0.16 || s < 0.16 || (v > 0.96 && s < 0.22)) continue;
+
+                            int bin = ((int)Math.Floor(h / (360.0 / numBins))) % numBins;
+                            if (bin < 0) bin += numBins;
+
+                            double w = s * (0.45 + 0.55 * (1.0 - Math.Abs(v - 0.65)));
+                            binWeight[bin] += w;
+                            binR[bin] += px.R * w;
+                            binG[bin] += px.G * w;
+                            binB[bin] += px.B * w;
+                        }
+                    }
+
+                    int bestBin = -1;
+                    double bestScore = 0;
+                    for (int bi = 0; bi < numBins; bi++)
+                    {
+                        double neighborhood = binWeight[bi]
+                            + 0.35 * binWeight[(bi + 1) % numBins]
+                            + 0.35 * binWeight[(bi + numBins - 1) % numBins];
+                        if (neighborhood > bestScore)
+                        {
+                            bestScore = neighborhood;
+                            bestBin = bi;
+                        }
+                    }
+
+                    byte rawR, rawG, rawB;
+                    if (bestBin >= 0 && binWeight[bestBin] > 0.0)
+                    {
+                        rawR = (byte)Math.Round(binR[bestBin] / binWeight[bestBin]);
+                        rawG = (byte)Math.Round(binG[bestBin] / binWeight[bestBin]);
+                        rawB = (byte)Math.Round(binB[bestBin] / binWeight[bestBin]);
+                    }
+                    else if (fallbackWeight > 0.0)
+                    {
+                        rawR = (byte)Math.Round(fallbackR / fallbackWeight);
+                        rawG = (byte)Math.Round(fallbackG / fallbackWeight);
+                        rawB = (byte)Math.Round(fallbackB / fallbackWeight);
+                    }
+                    else
+                    {
+                        return "#E2925C";
+                    }
+
+                    double outH, outS, outV;
+                    RgbToHsv(rawR, rawG, rawB, out outH, out outS, out outV);
+                    if (outS < 0.10)
+                    {
+                        // Monochrome wallpaper -> crisp warm slate-sand accent
+                        return "#C09A7E";
+                    }
+                    outS = Math.Max(0.45, Math.Min(0.84, outS));
+                    outV = Math.Max(0.68, Math.Min(0.92, outV));
+
+                    Color finCol = HsvToRgb(outH, outS, outV);
+                    byte finR = finCol.R, finG = finCol.G, finB = finCol.B;
+
+                    // Ensure crisp readability on dark obsidian glass (#161311)
+                    double luma = 0.2126 * finR + 0.7152 * finG + 0.0722 * finB;
+                    if (luma < 102.0)
+                    {
+                        double boost = Math.Min(0.48, (108.0 - luma) / 180.0);
+                        finR = (byte)Math.Min(255, Math.Round(finR + (255 - finR) * boost));
+                        finG = (byte)Math.Min(255, Math.Round(finG + (255 - finG) * boost));
+                        finB = (byte)Math.Min(255, Math.Round(finB + (255 - finB) * boost));
+                    }
+
+                    return string.Format("#{0:X2}{1:X2}{2:X2}", finR, finG, finB);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public void ApplyTheme(string newAccentHex, int newOpacityPct)
         {
             try
@@ -6958,6 +7239,7 @@ namespace OpenWidget
                 UpdateDraggableButtonUi();
                 ApplyCalendarWidgetTheme();
                 ApplyTimerWidgetTheme();
+                ApplyTodoWidgetTheme();
 
                 if (toastBorder != null)
                 {
@@ -8015,6 +8297,13 @@ namespace OpenWidget
             trayTimerItem.Click += (s, e) => SetTimerWidgetVisible(!showTimerWidget);
             menu.Items.Add(trayTimerItem);
 
+            trayTodoItem = new System.Windows.Forms.ToolStripMenuItem(L("✓ Yapılacaklar (To-Do Ekle / Geçmiş)", "✓ To-Do List (Add Task / History)"));
+            trayTodoItem.Click += (s, e) =>
+            {
+                OpenTodoEditorWindow(null, 0);
+            };
+            menu.Items.Add(trayTodoItem);
+
             trayTaskbarDevicesItem = new System.Windows.Forms.ToolStripMenuItem(showTaskbarDevices
                 ? L("🔋 Görev Çubuğu Cihaz Şarjlarını Gizle", "🔋 Hide Taskbar Device Batteries")
                 : L("🔋 Görev Çubuğu Cihaz Şarjlarını Göster", "🔋 Show Taskbar Device Batteries"));
@@ -8259,6 +8548,7 @@ namespace OpenWidget
                 if (traySettingsItem != null) traySettingsItem.Text = L("⚙ Widget Ayarları (Dil, Konum, Tema & Düzen)...", "⚙ Widget Settings (Language, Location, Theme & Layout)...");
                 if (trayCalendarItem != null) trayCalendarItem.Text = showCalendarWidget ? L("📅 Takvim Widget'ını Gizle", "📅 Hide Calendar Widget") : L("📅 Takvim Widget'ını Göster", "📅 Show Calendar Widget");
                 if (trayTimerItem != null) trayTimerItem.Text = showTimerWidget ? L("⏱ Aktivite Widgeti'ni Gizle", "⏱ Hide Activity Widget") : L("⏱ Aktivite Widgeti'ni Göster", "⏱ Show Activity Widget");
+                if (trayTodoItem != null) trayTodoItem.Text = L("✓ Yapılacaklar (To-Do Ekle / Geçmiş)", "✓ To-Do List (Add Task / History)");
                 if (trayTaskbarDevicesItem != null) trayTaskbarDevicesItem.Text = showTaskbarDevices ? L("🔋 Görev Çubuğu Cihaz Şarjlarını Gizle", "🔋 Hide Taskbar Device Batteries") : L("🔋 Görev Çubuğu Cihaz Şarjlarını Göster", "🔋 Show Taskbar Device Batteries");
                 if (trayLockItem != null)
                 {
@@ -8295,6 +8585,13 @@ namespace OpenWidget
                     BuildTimerWidgetUi();
                     ApplyTimerWidgetTheme();
                 }
+                if (todoWindow != null)
+                {
+                    todoWindow.Title = L("OpenWidget • Yapılacaklar", "OpenWidget • To-Do List");
+                    BuildTodoWidgetUi();
+                    ApplyTodoWidgetTheme();
+                    RebuildTodoWidgetList();
+                }
                 if (refreshTimerDetailedViewAction != null) refreshTimerDetailedViewAction();
                 Task.Run(() =>
                 {
@@ -8328,6 +8625,12 @@ namespace OpenWidget
                     if (timerWindowChrome != null) timerWindowChrome.ResizeBorderThickness = new Thickness(8);
                     if (timerResizeGrip != null) timerResizeGrip.Visibility = Visibility.Visible;
                 }
+                if (todoWindow != null)
+                {
+                    todoWindow.ResizeMode = ResizeMode.CanResize;
+                    if (todoWindowChrome != null) todoWindowChrome.ResizeBorderThickness = new Thickness(8);
+                    if (todoResizeGrip != null) todoResizeGrip.Visibility = Visibility.Visible;
+                }
                 if (trayLockItem != null) trayLockItem.Text = L("📌 Konumu ve Boyutu Kilitle (Sabit Mod)", "📌 Lock Position & Size (Fixed Mode)");
                 ShowToast(L("Taşınabilir Mod Açık: Sürükleyebilir veya kenarlardan boyutlandırabilirsiniz", "Unlocked Mode: Drag anywhere or resize from edges"));
             }
@@ -8347,6 +8650,12 @@ namespace OpenWidget
                     timerWindow.ResizeMode = ResizeMode.NoResize;
                     if (timerWindowChrome != null) timerWindowChrome.ResizeBorderThickness = new Thickness(0);
                     if (timerResizeGrip != null) timerResizeGrip.Visibility = Visibility.Collapsed;
+                }
+                if (todoWindow != null)
+                {
+                    todoWindow.ResizeMode = ResizeMode.NoResize;
+                    if (todoWindowChrome != null) todoWindowChrome.ResizeBorderThickness = new Thickness(0);
+                    if (todoResizeGrip != null) todoResizeGrip.Visibility = Visibility.Collapsed;
                 }
                 if (trayLockItem != null) trayLockItem.Text = L("🔓 Taşınabilir & Boyutlandırılabilir Modu Aç", "🔓 Enable Draggable & Resizable Mode");
                 SaveSettings();
@@ -8402,6 +8711,21 @@ namespace OpenWidget
                     btnTimerLockDrag.Content = new TextBlock { Text = "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                     btnTimerLockDrag.Background = HexBrush("#26201D");
                     btnTimerLockDrag.BorderBrush = Brushes.Transparent;
+                }
+            }
+            if (btnTodoLockDrag != null)
+            {
+                if (isDraggable)
+                {
+                    btnTodoLockDrag.Content = new TextBlock { Text = "🔓", FontSize = 10.5, Foreground = HexBrush(accentColorHex), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                    btnTodoLockDrag.Background = HexBrush("#33251D");
+                    btnTodoLockDrag.BorderBrush = HexBrush(accentColorHex);
+                }
+                else
+                {
+                    btnTodoLockDrag.Content = new TextBlock { Text = "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                    btnTodoLockDrag.Background = HexBrush("#26201D");
+                    btnTodoLockDrag.BorderBrush = Brushes.Transparent;
                 }
             }
         }
@@ -8970,6 +9294,37 @@ namespace OpenWidget
             colorCustomRow.Children.Add(btnWinPalette);
             colorSecStack.Children.Add(colorCustomRow);
 
+            Button btnMatchWallpaper = CreateStretchSettingsButton("#2A221E", "#4A3C34", L("Mevcut masaüstü duvar kağıdınızdan uyumlu bir vurgu rengi çıkarır", "Extracts a balanced accent color from your current desktop wallpaper"));
+            btnMatchWallpaper.Margin = new Thickness(0, 0, 0, 10);
+            btnMatchWallpaper.Padding = new Thickness(10, 6, 10, 6);
+            btnMatchWallpaper.Content = new TextBlock
+            {
+                Text = L("🖼 Duvar Kağıdımdan Al", "🖼 Match Wallpaper"),
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.SemiBold,
+                HorizontalAlignment = HorizontalAlignment.Center
+            };
+            btnMatchWallpaper.Click += (s, e) =>
+            {
+                string wpPath = GetCurrentDesktopWallpaperPath();
+                string extractedHex = ExtractAccentHexFromWallpaper(wpPath);
+                if (!string.IsNullOrEmpty(extractedHex))
+                {
+                    txtHexInput.Text = extractedHex;
+                    previewSwatch.Background = HexBrush(extractedHex);
+                    ApplyTheme(extractedHex, bgOpacityPercent);
+                    card.BorderBrush = HexBrush(extractedHex);
+                    syncTabsUi();
+                    ShowToast(L("🖼 Duvar kağıdı rengi uygulandı: ", "🖼 Wallpaper accent applied: ") + extractedHex);
+                }
+                else
+                {
+                    ShowToast(L("Duvar kağıdı bulunamadı veya okunamadı", "Could not read current desktop wallpaper"));
+                }
+            };
+            colorSecStack.Children.Add(btnMatchWallpaper);
+
             string[] presets = { "#E2925C", "#D97706", "#C08457", "#E07A5F", "#10B981", "#38BDF8", "#A78BFA", "#F43F5E" };
             string[] presetNames = IsEn
                 ? new string[] { "Default (#E2925C)", "Amber", "Bronze Brown", "Coral", "Emerald", "Sky Blue", "Lavender", "Ruby" }
@@ -9230,6 +9585,203 @@ namespace OpenWidget
             timerCompanionTop.Children.Add(btnToggleTimerWidget);
             timerCompanionCard.Child = timerCompanionTop;
             tabPanels[1].Children.Add(timerCompanionCard);
+
+            // Standalone Smart To-Do List Companion Card
+            Border todoCompanionCard = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Background = HexBrush(todoWidgetMode != 2 ? "#2C221C" : "#221C18"),
+                BorderBrush = HexBrush(todoWidgetMode != 2 ? accentColorHex : "#3B302A"),
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(13, 11, 13, 11),
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            StackPanel todoCompStack = new StackPanel();
+            Grid todoCompanionTop = new Grid();
+            todoCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            todoCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel todoCompanionInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            todoCompanionInfo.Children.Add(new TextBlock
+            {
+                Text = L("✓ Yapılacaklar (To-Do List)", "✓ To-Do List"),
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                TextWrapping = TextWrapping.Wrap
+            });
+            todoCompanionInfo.Children.Add(new TextBlock
+            {
+                Text = L("Öncelik kademeli akıllı masaüstü yapılacaklar listesi ve tamamlanan görev arşivi", "Smart desktop to-do widget with priority tiers & completed task archive"),
+                Foreground = HexBrush("#9E8E82"),
+                FontSize = 10.5,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
+            Grid.SetColumn(todoCompanionInfo, 0);
+            todoCompanionTop.Children.Add(todoCompanionInfo);
+
+            Button btnOpenTodoModalFromSettings = CreateStyledIconButton("#2E241E", "#4A3C34", L("Görev Ekle / Tamamlananlar Geçmişini Aç", "Add Task / Open Completed History"));
+            btnOpenTodoModalFromSettings.Padding = new Thickness(10, 5, 10, 5);
+            btnOpenTodoModalFromSettings.VerticalAlignment = VerticalAlignment.Center;
+            btnOpenTodoModalFromSettings.Content = new TextBlock { Text = L("+ Görev / Geçmiş", "+ Task / History"), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold };
+            btnOpenTodoModalFromSettings.Click += (s, e) => OpenTodoEditorWindow(null, 0);
+            Grid.SetColumn(btnOpenTodoModalFromSettings, 1);
+            todoCompanionTop.Children.Add(btnOpenTodoModalFromSettings);
+            todoCompStack.Children.Add(todoCompanionTop);
+
+            todoCompStack.Children.Add(new TextBlock
+            {
+                Text = L("Masaüstü Görünürlük Modu", "Desktop Visibility Mode"),
+                Foreground = HexBrush("#B8A99E"),
+                FontSize = 10.5,
+                Margin = new Thickness(0, 10, 0, 5)
+            });
+            UniformGrid todoModeGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 8) };
+            string[] todoModeNames = {
+                L("Akıllı (Görev varken)", "Smart (When Active)"),
+                L("Her Zaman Açık", "Always On"),
+                L("Kapalı", "Off")
+            };
+            Button[] todoModeBtns = new Button[3];
+            Action refreshTodoModeBtns = () =>
+            {
+                for (int mi = 0; mi < 3; mi++)
+                {
+                    bool active = (todoWidgetMode == mi);
+                    todoModeBtns[mi].Background = HexBrush(active ? "#38281E" : "#1D1815");
+                    todoModeBtns[mi].BorderBrush = HexBrush(active ? accentColorHex : "#3E322B");
+                    TextBlock tb = todoModeBtns[mi].Content as TextBlock;
+                    if (tb != null) tb.Foreground = HexBrush(active ? "#FAF6F2" : "#9E8E82");
+                }
+                todoCompanionCard.Background = HexBrush(todoWidgetMode != 2 ? "#2C221C" : "#221C18");
+                todoCompanionCard.BorderBrush = HexBrush(todoWidgetMode != 2 ? accentColorHex : "#3B302A");
+            };
+            for (int mi = 0; mi < 3; mi++)
+            {
+                int idx = mi;
+                Button mb = CreateStretchSettingsButton("#1D1815", "#3E322B", todoModeNames[mi]);
+                mb.Padding = new Thickness(6, 5, 6, 5);
+                mb.Margin = new Thickness(mi == 0 ? 0 : 3, 0, mi == 2 ? 0 : 3, 0);
+                mb.Content = new TextBlock { Text = todoModeNames[mi], FontSize = 10, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                mb.Click += (s, e) =>
+                {
+                    todoWidgetMode = idx;
+                    SaveSettings();
+                    UpdateTodoWidgetVisibility();
+                    refreshTodoModeBtns();
+                };
+                todoModeBtns[mi] = mb;
+                todoModeGrid.Children.Add(mb);
+            }
+            refreshTodoModeBtns();
+            todoCompStack.Children.Add(todoModeGrid);
+
+            Grid todoColorsHdr = new Grid { Margin = new Thickness(0, 4, 0, 4) };
+            todoColorsHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            todoColorsHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            todoColorsHdr.Children.Add(new TextBlock { Text = L("Öncelik Kademesi Renkleri", "Priority Tier Colors"), Foreground = HexBrush("#B8A99E"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center });
+            Button btnResetTodoColors = CreateStyledIconButton("#26201D", "#3E322B", L("Renkleri varsayılanlara döndür (Kırmızı / Yeşil / Mavi)", "Reset priority colors to defaults (Red / Green / Blue)"));
+            btnResetTodoColors.Padding = new Thickness(7, 2, 7, 2);
+            btnResetTodoColors.Content = new TextBlock { Text = L("↺ Varsayılanlar", "↺ Reset"), Foreground = HexBrush("#C7B9AE"), FontSize = 9.5, FontWeight = FontWeights.SemiBold };
+            Grid.SetColumn(btnResetTodoColors, 1);
+            todoColorsHdr.Children.Add(btnResetTodoColors);
+            todoCompStack.Children.Add(todoColorsHdr);
+
+            string[] urgentPresets = { "#EF4444", "#F43F5E", "#DC2626", "#F97316", "#E11D48", "#EC4899", "#FB7185" };
+            string[] normalPresets = { "#22C55E", "#10B981", "#2EA043", "#14B8A6", "#84CC16", "#E2925C", "#F59E0B" };
+            string[] somedayPresets = { "#38BDF8", "#3B82F6", "#60A5FA", "#6366F1", "#A78BFA", "#06B6D4", "#94A3B8" };
+            List<Border> urgentSwatches = new List<Border>();
+            List<Border> normalSwatches = new List<Border>();
+            List<Border> somedaySwatches = new List<Border>();
+
+            Action applyTodoColorChange = () =>
+            {
+                SaveSettings();
+                RebuildTodoWidgetList();
+                if (refreshTodoEditorAction != null) refreshTodoEditorAction();
+                if (refreshTimerDetailedViewAction != null) refreshTimerDetailedViewAction();
+            };
+
+            Action<string, string[], List<Border>, Func<string>, Action<string>> buildTodoColorRow = (lbl, todoPaletteHexes, swList, getHex, setHex) =>
+            {
+                todoCompStack.Children.Add(new TextBlock { Text = lbl, Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 3, 0, 4) });
+                Grid crow = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+                crow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                crow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                UniformGrid ug = new UniformGrid { Columns = 7, VerticalAlignment = VerticalAlignment.Center };
+                for (int si = 0; si < todoPaletteHexes.Length; si++)
+                {
+                    string hex = todoPaletteHexes[si];
+                    Border sw = new Border
+                    {
+                        Width = 20,
+                        Height = 20,
+                        CornerRadius = new CornerRadius(10),
+                        Background = HexBrush(hex),
+                        BorderBrush = Brushes.White,
+                        BorderThickness = new Thickness(hex.Equals(getHex(), StringComparison.OrdinalIgnoreCase) ? 2 : 0.6),
+                        Cursor = Cursors.Hand,
+                        ToolTip = hex
+                    };
+                    swList.Add(sw);
+                    sw.MouseLeftButtonDown += (s, e) =>
+                    {
+                        setHex(hex);
+                        foreach (Border b in swList) b.BorderThickness = new Thickness(0.6);
+                        sw.BorderThickness = new Thickness(2);
+                        applyTodoColorChange();
+                    };
+                    ug.Children.Add(sw);
+                }
+                Grid.SetColumn(ug, 0);
+                crow.Children.Add(ug);
+
+                Button btnPick = CreateStyledIconButton("#2A221E", "#4A3C34", L("Özel renk seç", "Pick custom color"));
+                btnPick.Margin = new Thickness(8, 0, 0, 0);
+                btnPick.Padding = new Thickness(8, 3, 8, 3);
+                btnPick.Content = new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), Foreground = HexBrush("#FAF6F2"), FontSize = 10 };
+                btnPick.Click += (s, e) =>
+                {
+                    Color cur = ParseColor(getHex());
+                    using (var dlg = new System.Windows.Forms.ColorDialog())
+                    {
+                        dlg.FullOpen = true;
+                        dlg.AnyColor = true;
+                        dlg.Color = System.Drawing.Color.FromArgb(cur.R, cur.G, cur.B);
+                        if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                        {
+                            string hex = string.Format("#{0:X2}{1:X2}{2:X2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
+                            setHex(hex);
+                            foreach (Border b in swList) b.BorderThickness = new Thickness(0.6);
+                            applyTodoColorChange();
+                        }
+                    }
+                };
+                Grid.SetColumn(btnPick, 1);
+                crow.Children.Add(btnPick);
+                todoCompStack.Children.Add(crow);
+            };
+
+            buildTodoColorRow("🔴 " + L("Acil", "Urgent"), urgentPresets, urgentSwatches, () => todoColorUrgentHex, (h) => todoColorUrgentHex = h);
+            buildTodoColorRow("🟢 " + L("Yapılacaklar", "To-Do"), normalPresets, normalSwatches, () => todoColorNormalHex, (h) => todoColorNormalHex = h);
+            buildTodoColorRow("🔵 " + L("Bi ara yapılacaklar", "Someday"), somedayPresets, somedaySwatches, () => todoColorSomedayHex, (h) => todoColorSomedayHex = h);
+
+            btnResetTodoColors.Click += (s, e) =>
+            {
+                todoColorUrgentHex = "#EF4444";
+                todoColorNormalHex = "#22C55E";
+                todoColorSomedayHex = "#38BDF8";
+                for (int i = 0; i < urgentSwatches.Count; i++) urgentSwatches[i].BorderThickness = new Thickness(i == 0 ? 2 : 0.6);
+                for (int i = 0; i < normalSwatches.Count; i++) normalSwatches[i].BorderThickness = new Thickness(i == 0 ? 2 : 0.6);
+                for (int i = 0; i < somedaySwatches.Count; i++) somedaySwatches[i].BorderThickness = new Thickness(i == 0 ? 2 : 0.6);
+                applyTodoColorChange();
+                ShowToast(L("To-Do renkleri varsayılanlara döndürüldü", "To-Do colors reset to defaults"));
+            };
+
+            todoCompanionCard.Child = todoCompStack;
+            tabPanels[1].Children.Add(todoCompanionCard);
 
             // Taskbar Wireless Battery Overlay Card
             Border taskbarDevCard = new Border
@@ -12005,6 +12557,13 @@ namespace OpenWidget
             };
             rightBtns.Children.Add(btnQuickAdd);
 
+            Button btnCalTodoAdd = CreateStyledIconButton("#26201D", "Transparent", L("Yapılacak Görev Ekle / To-Do List", "Add To-Do Task / Open To-Do List"));
+            btnCalTodoAdd.Width = 22; btnCalTodoAdd.Height = 22;
+            btnCalTodoAdd.Margin = new Thickness(0, 0, 3, 0);
+            btnCalTodoAdd.Content = new TextBlock { Text = "✓", Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, -1, 0, 0) };
+            btnCalTodoAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
+            rightBtns.Children.Add(btnCalTodoAdd);
+
             Button btnSyncCal = CreateStyledIconButton("#26201D", "Transparent", L("Takvimi Şimdi Senkronize Et", "Sync Calendar Now"));
             btnSyncCal.Width = 22; btnSyncCal.Height = 22;
             btnSyncCal.Margin = new Thickness(0, 0, 3, 0);
@@ -13569,7 +14128,7 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 5, 0)
             });
-            btnTimerJournalAdd = CreateStyledIconButton("#2E2520", "#4A3C34", L("Bugün için günlük notu ekle / düzenle", "Add / edit today's journal note"));
+            btnTimerJournalAdd = CreateStyledIconButton("#2E2520", "#4A3C34", L("Görev (To-Do) veya günlük notu ekle", "Add To-Do task or daily journal note"));
             btnTimerJournalAdd.Width = 20;
             btnTimerJournalAdd.Height = 19;
             btnTimerJournalAdd.Padding = new Thickness(0);
@@ -13583,7 +14142,7 @@ namespace OpenWidget
                 Foreground = HexBrush("#FAF6F2"),
                 Margin = new Thickness(0, -1.5, 0, 0)
             };
-            btnTimerJournalAdd.Click += (s, e) => OpenDailyJournalWindow(DateTime.Today);
+            btnTimerJournalAdd.Click += (s, e) => ShowTimerQuickAddMenu(btnTimerJournalAdd);
             titleStack.Children.Add(btnTimerJournalAdd);
             Grid.SetColumn(titleStack, 0);
             topBar.Children.Add(titleStack);
@@ -14393,6 +14952,24 @@ namespace OpenWidget
                 string oneLine = rec.JournalNote.Trim().Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
                 if (oneLine.Length > 70) oneLine = oneLine.Substring(0, 67) + "...";
                 sb.AppendFormat("\n{0}: {1}", L("📝 Günlük", "📝 Journal"), oneLine);
+            }
+            List<TodoItem> dayCompletedTodos;
+            if (completedTodosByDate.TryGetValue(date.Date, out dayCompletedTodos) && dayCompletedTodos.Count > 0)
+            {
+                StringBuilder todoTipSb = new StringBuilder();
+                int takeTodos = Math.Min(2, dayCompletedTodos.Count);
+                for (int ti = 0; ti < takeTodos; ti++)
+                {
+                    if (ti > 0) todoTipSb.Append(", ");
+                    string tTitle = (dayCompletedTodos[ti].Text ?? "").Trim().Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+                    if (tTitle.Length > 32) tTitle = tTitle.Substring(0, 29) + "...";
+                    todoTipSb.Append(tTitle);
+                }
+                if (dayCompletedTodos.Count > 2)
+                {
+                    todoTipSb.AppendFormat(" +{0}", dayCompletedTodos.Count - 2);
+                }
+                sb.AppendFormat("\n" + L("✅ Tamamlanan ({0}): {1}", "✅ Completed ({0}): {1}"), dayCompletedTodos.Count, todoTipSb.ToString());
             }
             sb.AppendFormat("\n{0}", L("(Detay için tıklayın)", "(Click for details)"));
             return sb.ToString();
@@ -15564,7 +16141,7 @@ namespace OpenWidget
             {
                 Title = L("Günlere Detaylı Bakış", "Detailed Day View"),
                 Width = 690,
-                Height = 475,
+                Height = Math.Min(530, Math.Max(460, SystemParameters.WorkArea.Height - 36)),
                 WindowStartupLocation = WindowStartupLocation.CenterScreen,
                 WindowStyle = WindowStyle.None,
                 AllowsTransparency = true,
@@ -15591,9 +16168,10 @@ namespace OpenWidget
             outerCard.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.70 };
 
             Grid root = new Grid();
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Weekly & Monthly Summary Strip
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 52-Week Heatmap
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Bottom Grid
 
             Grid hdr = new Grid { Margin = new Thickness(0, 0, 0, 10), Background = Brushes.Transparent, Cursor = Cursors.SizeAll };
             hdr.MouseLeftButtonDown += (s, e) =>
@@ -15621,6 +16199,75 @@ namespace OpenWidget
             Grid.SetRow(hdr, 0);
             root.Children.Add(hdr);
 
+            // Weekly & Monthly Activity Summary Strip
+            Grid summaryStrip = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+            summaryStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            summaryStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
+            summaryStrip.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            Border weekSummaryBadge = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = HexBrush("#1E1815"),
+                BorderBrush = HexBrush("#382E28"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7, 11, 7)
+            };
+            StackPanel weekSumStack = new StackPanel();
+            weekSumStack.Children.Add(new TextBlock
+            {
+                Text = L("📅 Bu Hafta", "📅 This Week"),
+                Foreground = HexBrush(accentColorHex),
+                FontSize = 10,
+                FontWeight = FontWeights.Bold
+            });
+            TextBlock txtWeekSummaryVal = new TextBlock
+            {
+                Text = "",
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            weekSumStack.Children.Add(txtWeekSummaryVal);
+            weekSummaryBadge.Child = weekSumStack;
+            Grid.SetColumn(weekSummaryBadge, 0);
+            summaryStrip.Children.Add(weekSummaryBadge);
+
+            Border monthSummaryBadge = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = HexBrush("#1E1815"),
+                BorderBrush = HexBrush("#382E28"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(11, 7, 11, 7)
+            };
+            StackPanel monthSumStack = new StackPanel();
+            monthSumStack.Children.Add(new TextBlock
+            {
+                Text = L("🗓 Bu Ay", "🗓 This Month"),
+                Foreground = HexBrush(accentColorHex),
+                FontSize = 10,
+                FontWeight = FontWeights.Bold
+            });
+            TextBlock txtMonthSummaryVal = new TextBlock
+            {
+                Text = "",
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 2, 0, 0)
+            };
+            monthSumStack.Children.Add(txtMonthSummaryVal);
+            monthSummaryBadge.Child = monthSumStack;
+            Grid.SetColumn(monthSummaryBadge, 2);
+            summaryStrip.Children.Add(monthSummaryBadge);
+
+            Grid.SetRow(summaryStrip, 1);
+            root.Children.Add(summaryStrip);
+
             Border hmContainer = new Border
             {
                 CornerRadius = new CornerRadius(11),
@@ -15632,7 +16279,7 @@ namespace OpenWidget
             };
             Canvas detailCanvas = new Canvas { Width = 626, Height = 102, ClipToBounds = true };
             hmContainer.Child = detailCanvas;
-            Grid.SetRow(hmContainer, 1);
+            Grid.SetRow(hmContainer, 2);
             root.Children.Add(hmContainer);
 
             Grid bottomGrid = new Grid();
@@ -15745,7 +16392,7 @@ namespace OpenWidget
             Grid.SetColumn(rightGamesCard, 2);
             bottomGrid.Children.Add(rightGamesCard);
 
-            Grid.SetRow(bottomGrid, 2);
+            Grid.SetRow(bottomGrid, 3);
             root.Children.Add(bottomGrid);
 
             List<Border> detailCells = new List<Border>(375);
@@ -15764,6 +16411,49 @@ namespace OpenWidget
                 txtSelDow.Foreground = HexBrush(accentColorHex);
                 txtSelDayNum.Text = selectedDate.Day.ToString();
                 txtSelMonthYear.Text = months[selectedDate.Month] + " " + selectedDate.Year;
+
+                // Refresh Weekly (Monday..Today) & Monthly (1st..Today) totals
+                DateTime sumToday = DateTime.Today;
+                int sumDow = ((int)sumToday.DayOfWeek + 6) % 7;
+                DateTime weekStart = sumToday.AddDays(-sumDow);
+                DateTime monthStart = new DateTime(sumToday.Year, sumToday.Month, 1);
+
+                int wkStudyWorkSec = 0, wkGameSec = 0, wkDoneTasks = 0;
+                for (DateTime d = weekStart; d <= sumToday; d = d.AddDays(1))
+                {
+                    DailyActivityRecord wRec;
+                    if (activityByDate.TryGetValue(d, out wRec) && wRec != null)
+                    {
+                        wkStudyWorkSec += wRec.StudySeconds + wRec.WorkSeconds;
+                        wkGameSec += wRec.GameSeconds;
+                    }
+                    List<TodoItem> wTodos;
+                    if (completedTodosByDate.TryGetValue(d, out wTodos) && wTodos != null)
+                        wkDoneTasks += wTodos.Count;
+                }
+
+                int moStudyWorkSec = 0, moGameSec = 0, moDoneTasks = 0;
+                for (DateTime d = monthStart; d <= sumToday; d = d.AddDays(1))
+                {
+                    DailyActivityRecord mRec;
+                    if (activityByDate.TryGetValue(d, out mRec) && mRec != null)
+                    {
+                        moStudyWorkSec += mRec.StudySeconds + mRec.WorkSeconds;
+                        moGameSec += mRec.GameSeconds;
+                    }
+                    List<TodoItem> mTodos;
+                    if (completedTodosByDate.TryGetValue(d, out mTodos) && mTodos != null)
+                        moDoneTasks += mTodos.Count;
+                }
+
+                txtWeekSummaryVal.Text = string.Format("{0} {1} · {2} {3} · {4} {5}",
+                    FormatDurationLocalized(wkStudyWorkSec), L("Ders/İş", "Study/Work"),
+                    FormatDurationLocalized(wkGameSec), L("Oyun", "Gaming"),
+                    wkDoneTasks, L("Biten Görev", "Tasks Done"));
+                txtMonthSummaryVal.Text = string.Format("{0} {1} · {2} {3} · {4} {5}",
+                    FormatDurationLocalized(moStudyWorkSec), L("Ders/İş", "Study/Work"),
+                    FormatDurationLocalized(moGameSec), L("Oyun", "Gaming"),
+                    moDoneTasks, L("Biten Görev", "Tasks Done"));
 
                 detStudyBar.Background = BuildSplitBrush(timerStudyColorHex, timerWorkColorHex, true);
                 detGameBar.Background = HexBrush(timerGameColorHex);
@@ -15858,6 +16548,82 @@ namespace OpenWidget
                     gamesListPanel.Children.Add(noteCard);
                 }
 
+                List<TodoItem> dayCompletedTodos;
+                completedTodosByDate.TryGetValue(selectedDate.Date, out dayCompletedTodos);
+                bool hasCompletedTodos = (dayCompletedTodos != null && dayCompletedTodos.Count > 0);
+                if (hasCompletedTodos)
+                {
+                    Border todoDayCard = new Border
+                    {
+                        CornerRadius = new CornerRadius(8),
+                        Background = HexBrush("#1F2620"),
+                        BorderBrush = HexBrush("#2D5A3E"),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 7, 10, 8),
+                        Margin = new Thickness(0, 0, 0, 7)
+                    };
+                    StackPanel tds = new StackPanel();
+                    tds.Children.Add(new TextBlock
+                    {
+                        Text = string.Format(L("✅ Tamamlanan Görevler ({0})", "✅ Completed Tasks ({0})"), dayCompletedTodos.Count),
+                        Foreground = HexBrush("#6EE7B7"),
+                        FontSize = 11,
+                        FontWeight = FontWeights.Bold,
+                        Margin = new Thickness(0, 0, 0, 5)
+                    });
+                    for (int ti = 0; ti < dayCompletedTodos.Count; ti++)
+                    {
+                        TodoItem tItem = dayCompletedTodos[ti];
+                        string pCol = GetTodoPriorityColorHex(tItem.Priority);
+                        string timeStr = tItem.CompletedTicks > 0
+                            ? new DateTime(tItem.CompletedTicks, DateTimeKind.Utc).ToLocalTime().ToString("HH:mm")
+                            : "";
+                        Grid tRow = new Grid { Margin = new Thickness(0, ti == 0 ? 0 : 4, 0, 0) };
+                        tRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                        tRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        tRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                        Border dot = new Border
+                        {
+                            Width = 8,
+                            Height = 8,
+                            CornerRadius = new CornerRadius(4),
+                            Background = HexBrush(pCol),
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(0, 1, 7, 0),
+                            ToolTip = GetTodoPriorityLabel(tItem.Priority)
+                        };
+                        Grid.SetColumn(dot, 0);
+                        tRow.Children.Add(dot);
+
+                        TextBlock tbText = new TextBlock
+                        {
+                            Text = tItem.Text ?? "",
+                            Foreground = HexBrush("#FAF6F2"),
+                            FontSize = 11,
+                            TextWrapping = TextWrapping.Wrap,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        Grid.SetColumn(tbText, 1);
+                        tRow.Children.Add(tbText);
+
+                        TextBlock tbTime = new TextBlock
+                        {
+                            Text = timeStr,
+                            Foreground = HexBrush("#9E8E82"),
+                            FontSize = 9.5,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Margin = new Thickness(8, 0, 0, 0)
+                        };
+                        Grid.SetColumn(tbTime, 2);
+                        tRow.Children.Add(tbTime);
+
+                        tds.Children.Add(tRow);
+                    }
+                    todoDayCard.Child = tds;
+                    gamesListPanel.Children.Add(todoDayCard);
+                }
+
                 List<KeyValuePair<string, int>> entries = new List<KeyValuePair<string, int>>();
                 int trackedSum = 0;
                 if (rec != null && rec.GameBreakdown != null)
@@ -15884,8 +16650,12 @@ namespace OpenWidget
 
                 if (entries.Count == 0)
                 {
-                    txtGamesBadge.Text = string.IsNullOrEmpty(dayNote) ? L("Kayıt yok", "No records") : L("Günlük var", "Has note");
-                    if (string.IsNullOrEmpty(dayNote))
+                    List<string> badgeParts = new List<string>();
+                    if (!string.IsNullOrEmpty(dayNote)) badgeParts.Add(L("Günlük", "Journal"));
+                    if (hasCompletedTodos) badgeParts.Add(dayCompletedTodos.Count + L(" görev", " tasks"));
+                    txtGamesBadge.Text = badgeParts.Count > 0 ? string.Join(" • ", badgeParts.ToArray()) : L("Kayıt yok", "No records");
+
+                    if (string.IsNullOrEmpty(dayNote) && !hasCompletedTodos)
                     {
                         Border emptyBox = new Border
                         {
@@ -15898,7 +16668,7 @@ namespace OpenWidget
                         };
                         emptyBox.Child = new TextBlock
                         {
-                            Text = L("Bu tarihte kaydedilmiş oyun veya günlük notu bulunmuyor.", "No games or journal note recorded on this date."),
+                            Text = L("Bu tarihte kaydedilmiş oyun, günlük notu veya tamamlanan görev bulunmuyor.", "No games, journal note, or completed tasks recorded on this date."),
                             Foreground = HexBrush("#8E7F74"),
                             FontSize = 11.5,
                             HorizontalAlignment = HorizontalAlignment.Center,
@@ -15922,7 +16692,9 @@ namespace OpenWidget
                     entries.Sort((a, b) => b.Value.CompareTo(a.Value));
                     int maxSec = Math.Max(1, entries[0].Value);
                     int denomTotal = Math.Max(1, Math.Max(gm, trackedSum));
-                    txtGamesBadge.Text = entries.Count + L(" oyun", " games");
+                    txtGamesBadge.Text = hasCompletedTodos
+                        ? string.Format(L("{0} oyun • {1} görev", "{0} games • {1} tasks"), entries.Count, dayCompletedTodos.Count)
+                        : (entries.Count + L(" oyun", " games"));
 
                     for (int gi = 0; gi < entries.Count; gi++)
                     {
@@ -16336,5 +17108,1320 @@ namespace OpenWidget
             };
             timerDetailedWindow.Show();
         }
+
+        #region To-Do List Widget & Persistence
+
+        private bool todoIsInternalHeightUpdate = false;
+
+        private string GetTodoPriorityColorHex(int priority)
+        {
+            if (priority == 0) return string.IsNullOrEmpty(todoColorUrgentHex) ? "#EF4444" : todoColorUrgentHex;
+            if (priority == 2) return string.IsNullOrEmpty(todoColorSomedayHex) ? "#38BDF8" : todoColorSomedayHex;
+            return string.IsNullOrEmpty(todoColorNormalHex) ? "#22C55E" : todoColorNormalHex;
+        }
+
+        private string GetTodoPriorityLabel(int priority)
+        {
+            if (priority == 0) return L("Acil", "Urgent");
+            if (priority == 2) return L("Bi ara yapılacaklar", "Someday");
+            return L("Yapılacaklar", "To-Do");
+        }
+
+        private static int CompareActiveTodos(TodoItem a, TodoItem b)
+        {
+            if (a == null && b == null) return 0;
+            if (a == null) return -1;
+            if (b == null) return 1;
+            int p = a.Priority.CompareTo(b.Priority);
+            if (p != 0) return p;
+            int t = a.CreatedTicks.CompareTo(b.CreatedTicks);
+            if (t != 0) return t;
+            return string.CompareOrdinal(a.Id ?? "", b.Id ?? "");
+        }
+
+        private int GetActiveTodoCount()
+        {
+            int c = 0;
+            for (int i = 0; i < todoItems.Count; i++)
+            {
+                if (!todoItems[i].IsCompleted) c++;
+            }
+            return c;
+        }
+
+        private void RebuildCompletedTodosIndex()
+        {
+            completedTodosByDate.Clear();
+            for (int i = 0; i < todoItems.Count; i++)
+            {
+                TodoItem it = todoItems[i];
+                if (!it.IsCompleted || it.CompletedTicks <= 0) continue;
+                DateTime localDate = new DateTime(it.CompletedTicks, DateTimeKind.Utc).ToLocalTime().Date;
+                List<TodoItem> list;
+                if (!completedTodosByDate.TryGetValue(localDate, out list))
+                {
+                    list = new List<TodoItem>();
+                    completedTodosByDate[localDate] = list;
+                }
+                list.Add(it);
+            }
+            foreach (var kv in completedTodosByDate)
+            {
+                kv.Value.Sort((a, b) => a.CompletedTicks.CompareTo(b.CompletedTicks));
+            }
+        }
+
+        private static List<TodoItem> TryParseTodoFile(string path, out bool hasValidHeader)
+        {
+            hasValidHeader = false;
+            List<TodoItem> list = new List<TodoItem>();
+            try
+            {
+                if (!File.Exists(path)) return list;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = lines[i];
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    string trimmed = line.Trim();
+                    if (trimmed.StartsWith("#openwidget-todo", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasValidHeader = true;
+                        continue;
+                    }
+                    if (trimmed.StartsWith("#")) continue;
+
+                    string[] parts = trimmed.Split('|');
+                    if (parts.Length < 6) continue;
+
+                    int priority;
+                    long createdTicks;
+                    long completedTicks;
+                    if (!int.TryParse(parts[1], out priority)) continue;
+                    if (!long.TryParse(parts[2], out createdTicks)) continue;
+                    bool isCompleted = (parts[3] == "1" || parts[3].Equals("true", StringComparison.OrdinalIgnoreCase));
+                    if (!long.TryParse(parts[4], out completedTicks)) completedTicks = 0;
+
+                    string textPayload = parts[5];
+                    string decodedText = "";
+                    if (textPayload.StartsWith("b64:", StringComparison.Ordinal))
+                    {
+                        try
+                        {
+                            byte[] rawBytes = Convert.FromBase64String(textPayload.Substring(4));
+                            decodedText = Encoding.UTF8.GetString(rawBytes);
+                        }
+                        catch { continue; }
+                    }
+                    else
+                    {
+                        decodedText = textPayload;
+                    }
+                    if (string.IsNullOrWhiteSpace(decodedText)) continue;
+
+                    TodoItem item = new TodoItem
+                    {
+                        Id = string.IsNullOrEmpty(parts[0]) ? Guid.NewGuid().ToString("N") : parts[0],
+                        Priority = Math.Max(0, Math.Min(2, priority)),
+                        CreatedTicks = createdTicks,
+                        IsCompleted = isCompleted,
+                        CompletedTicks = isCompleted ? completedTicks : 0,
+                        Text = decodedText.Trim()
+                    };
+                    list.Add(item);
+                    hasValidHeader = true;
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private void LoadTodoItems()
+        {
+            try
+            {
+                todoDataFilePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "todo_items.dat");
+                todoItems.Clear();
+                completedTodosByDate.Clear();
+                lastSavedTodoPayload = null;
+
+                bool pValid, bValid, tValid;
+                List<TodoItem> primary = TryParseTodoFile(todoDataFilePath, out pValid);
+                List<TodoItem> backup = TryParseTodoFile(todoDataFilePath + ".bak", out bValid);
+                List<TodoItem> temp = TryParseTodoFile(todoDataFilePath + ".tmp", out tValid);
+
+                bool needsRepairSave = false;
+                if (pValid)
+                {
+                    todoItems.AddRange(primary);
+                }
+                else if (bValid)
+                {
+                    todoItems.AddRange(backup);
+                    needsRepairSave = true;
+                }
+                else if (tValid)
+                {
+                    todoItems.AddRange(temp);
+                    needsRepairSave = true;
+                }
+
+                RebuildCompletedTodosIndex();
+                if (needsRepairSave)
+                {
+                    SaveTodoItems();
+                }
+            }
+            catch { }
+        }
+
+        private void SaveTodoItems()
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(todoDataFilePath))
+                    todoDataFilePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "todo_items.dat");
+
+                StringBuilder sb = new StringBuilder(256 + todoItems.Count * 96);
+                sb.AppendLine("#openwidget-todo-v1");
+                for (int i = 0; i < todoItems.Count; i++)
+                {
+                    TodoItem it = todoItems[i];
+                    if (it == null || string.IsNullOrWhiteSpace(it.Text)) continue;
+                    string b64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(it.Text.Trim()));
+                    sb.Append(string.IsNullOrEmpty(it.Id) ? Guid.NewGuid().ToString("N") : it.Id)
+                      .Append('|').Append(Math.Max(0, Math.Min(2, it.Priority)))
+                      .Append('|').Append(it.CreatedTicks)
+                      .Append('|').Append(it.IsCompleted ? '1' : '0')
+                      .Append('|').Append(it.IsCompleted ? it.CompletedTicks : 0L)
+                      .Append("|b64:").Append(b64)
+                      .AppendLine();
+                }
+
+                string payload = sb.ToString();
+                if (string.Equals(payload, lastSavedTodoPayload, StringComparison.Ordinal)) return;
+                WriteAllTextAtomic(todoDataFilePath, payload, new UTF8Encoding(false));
+                lastSavedTodoPayload = payload;
+            }
+            catch { }
+        }
+
+        private void NotifyTodoDataChanged(bool checkVisibility)
+        {
+            RebuildCompletedTodosIndex();
+            SaveTodoItems();
+            RebuildTodoWidgetList();
+            if (checkVisibility) UpdateTodoWidgetVisibility();
+            if (refreshTodoEditorAction != null) refreshTodoEditorAction();
+            if (refreshTimerDetailedViewAction != null) refreshTimerDetailedViewAction();
+        }
+
+        private void AddTodoItem(string text, int priority)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            TodoItem item = new TodoItem
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Text = text.Trim(),
+                Priority = Math.Max(0, Math.Min(2, priority)),
+                CreatedTicks = DateTime.UtcNow.Ticks,
+                IsCompleted = false,
+                CompletedTicks = 0
+            };
+            todoItems.Add(item);
+            NotifyTodoDataChanged(true);
+            ShowToast(string.Format(L("✓ Eklendi ({0}): {1}", "✓ Added ({0}): {1}"), GetTodoPriorityLabel(item.Priority), TruncateTodoToastText(item.Text)));
+        }
+
+        private void UpdateTodoItem(TodoItem item, string newText, int newPriority)
+        {
+            if (item == null || string.IsNullOrWhiteSpace(newText)) return;
+            item.Text = newText.Trim();
+            item.Priority = Math.Max(0, Math.Min(2, newPriority));
+            NotifyTodoDataChanged(true);
+            ShowToast(L("✎ Görev güncellendi", "✎ Task updated"));
+        }
+
+        private void CompleteTodoItem(TodoItem item)
+        {
+            if (item == null || item.IsCompleted) return;
+            item.IsCompleted = true;
+            item.CompletedTicks = DateTime.UtcNow.Ticks;
+            NotifyTodoDataChanged(true);
+            ShowToast(L("✓ Tamamlandı: ", "✓ Completed: ") + TruncateTodoToastText(item.Text));
+        }
+
+        private void UncompleteTodoItem(TodoItem item)
+        {
+            if (item == null || !item.IsCompleted) return;
+            item.IsCompleted = false;
+            item.CompletedTicks = 0;
+            NotifyTodoDataChanged(true);
+            ShowToast(L("↩ Geri alındı: ", "↩ Restored: ") + TruncateTodoToastText(item.Text));
+        }
+
+        private void DeleteTodoItem(TodoItem item)
+        {
+            if (item == null) return;
+            todoItems.Remove(item);
+            NotifyTodoDataChanged(true);
+            ShowToast(L("🗑 Görev silindi", "🗑 Task deleted"));
+        }
+
+        private static string TruncateTodoToastText(string text)
+        {
+            string s = (text ?? "").Trim().Replace("\r\n", " ").Replace('\r', ' ').Replace('\n', ' ');
+            if (s.Length > 34) return s.Substring(0, 31) + "...";
+            return s;
+        }
+
+        private void ShowTimerQuickAddMenu(UIElement target)
+        {
+            if (target == null) return;
+            if (timerQuickAddPopup == null)
+            {
+                timerQuickAddPopup = new Popup
+                {
+                    AllowsTransparency = true,
+                    StaysOpen = false,
+                    Placement = PlacementMode.Bottom,
+                    VerticalOffset = 4
+                };
+            }
+
+            Border menuCard = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = HexBrush("#F51D1815"),
+                BorderBrush = HexBrush(accentColorHex),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6),
+                Margin = new Thickness(4)
+            };
+            menuCard.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 12, Opacity = 0.65 };
+
+            StackPanel stack = new StackPanel { MinWidth = 175 };
+
+            Button btnAddTodo = CreateStretchSettingsButton("#2A221D", "#3E322B", L("Öncelikli yeni yapılacak görev ekle", "Add a new prioritized to-do task"));
+            btnAddTodo.Padding = new Thickness(9, 6, 9, 6);
+            btnAddTodo.Margin = new Thickness(0, 0, 0, 4);
+            btnAddTodo.HorizontalContentAlignment = HorizontalAlignment.Left;
+            btnAddTodo.Content = new TextBlock { Text = L("✓ Yeni Görev Ekle (To-Do)", "✓ Add New Task (To-Do)"), Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnAddTodo.Click += (s, e) =>
+            {
+                timerQuickAddPopup.IsOpen = false;
+                OpenTodoEditorWindow(null, 0);
+            };
+            stack.Children.Add(btnAddTodo);
+
+            Button btnAddJournal = CreateStretchSettingsButton("#241E1A", "#3E322B", L("Bugün için günlük notu ekle / düzenle", "Add / edit today's daily journal note"));
+            btnAddJournal.Padding = new Thickness(9, 6, 9, 6);
+            btnAddJournal.HorizontalContentAlignment = HorizontalAlignment.Left;
+            btnAddJournal.Content = new TextBlock { Text = L("📝 Bugüne Günlük Notu", "📝 Today's Daily Journal"), Foreground = HexBrush("#D7CBC2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnAddJournal.Click += (s, e) =>
+            {
+                timerQuickAddPopup.IsOpen = false;
+                OpenDailyJournalWindow(DateTime.Today);
+            };
+            stack.Children.Add(btnAddJournal);
+
+            menuCard.Child = stack;
+            timerQuickAddPopup.PlacementTarget = target;
+            timerQuickAddPopup.Child = menuCard;
+            timerQuickAddPopup.IsOpen = true;
+        }
+
+        private void InitializeTodoWidget()
+        {
+            if (todoWindow != null) return;
+
+            LoadTodoItems();
+
+            todoWindow = new Window
+            {
+                Title = L("OpenWidget • Yapılacaklar", "OpenWidget • To-Do List"),
+                MinWidth = 240,
+                MinHeight = 114,
+                Width = savedTodoWidth,
+                Height = savedTodoHeight,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                ResizeMode = isDraggable ? ResizeMode.CanResize : ResizeMode.NoResize,
+                ShowInTaskbar = false,
+                Topmost = false,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            Program.TryApplyWindowIcon(todoWindow);
+            TextOptions.SetTextFormattingMode(todoWindow, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(todoWindow, TextRenderingMode.ClearType);
+            RenderOptions.SetClearTypeHint(todoWindow, ClearTypeHint.Enabled);
+
+            if (IsPositionWithinVirtualDesktop(savedTodoLeft, savedTodoTop, savedTodoWidth, savedTodoHeight))
+            {
+                todoWindow.Left = savedTodoLeft;
+                todoWindow.Top = savedTodoTop;
+            }
+            else
+            {
+                Rect workArea = GetWindowMonitorWorkArea(this);
+                double baseLeft = !double.IsNaN(savedCalLeft) ? (savedCalLeft - savedTodoWidth - 10) : (this.Left - savedTodoWidth - 10);
+                if (baseLeft < workArea.Left + 10) baseLeft = workArea.Left + 14;
+                double baseTop = !double.IsNaN(savedCalTop) ? savedCalTop : this.Top;
+                if (baseTop + savedTodoHeight > workArea.Bottom - 10)
+                    baseTop = Math.Max(workArea.Top + 14, workArea.Bottom - savedTodoHeight - 14);
+                todoWindow.Left = baseLeft;
+                todoWindow.Top = baseTop;
+                savedTodoLeft = todoWindow.Left;
+                savedTodoTop = todoWindow.Top;
+            }
+
+            todoWindowChrome = new WindowChrome
+            {
+                CaptionHeight = 0,
+                CornerRadius = new CornerRadius(0),
+                GlassFrameThickness = new Thickness(0),
+                NonClientFrameEdges = NonClientFrameEdges.None,
+                ResizeBorderThickness = isDraggable ? new Thickness(8) : new Thickness(0)
+            };
+            WindowChrome.SetWindowChrome(todoWindow, todoWindowChrome);
+
+            todoWindow.SizeChanged += (s, e) =>
+            {
+                if (todoWindow.ActualWidth >= 240 && todoWindow.ActualHeight >= 114)
+                {
+                    if (e.HeightChanged && isDraggable && !todoIsInternalHeightUpdate && isTodoWindowInitialized)
+                    {
+                        todoUserResizedHeight = true;
+                    }
+                    savedTodoWidth = todoWindow.ActualWidth;
+                    savedTodoHeight = todoWindow.ActualHeight;
+                    SaveSettingsDebounced();
+                }
+            };
+
+            todoWindow.PreviewMouseLeftButtonDown += (s, e) =>
+            {
+                if (!isDraggable) return;
+                DependencyObject dep = e.OriginalSource as DependencyObject;
+                while (dep != null && dep != todoWindow)
+                {
+                    if (dep is ButtonBase || dep is Slider || dep is Thumb || dep is TextBox || dep is ScrollBar)
+                        return;
+                    if (dep is FrameworkElement)
+                    {
+                        FrameworkElement fe = (FrameworkElement)dep;
+                        if (fe.Tag != null && fe.Tag.ToString() == "Interactive") return;
+                    }
+                    dep = VisualTreeHelper.GetParent(dep);
+                }
+                try
+                {
+                    IntPtr thwnd = cachedTodoHwnd != IntPtr.Zero ? cachedTodoHwnd : new WindowInteropHelper(todoWindow).Handle;
+                    ReleaseCapture();
+                    SendMessage(thwnd, WM_NCLBUTTONDOWN, (IntPtr)HT_CAPTION, IntPtr.Zero);
+                    savedTodoLeft = todoWindow.Left;
+                    savedTodoTop = todoWindow.Top;
+                    SaveSettingsDebounced();
+                    e.Handled = true;
+                }
+                catch { }
+            };
+
+            todoWindow.LocationChanged += (s, e) =>
+            {
+                if (isTodoWindowInitialized && !double.IsNaN(todoWindow.Left) && !double.IsNaN(todoWindow.Top) && todoWindow.Left > -10000 && todoWindow.Top > -10000)
+                {
+                    savedTodoLeft = todoWindow.Left;
+                    savedTodoTop = todoWindow.Top;
+                    SaveSettingsDebounced();
+                }
+            };
+
+            todoWindow.Loaded += (s, e) =>
+            {
+                IntPtr thwnd = new WindowInteropHelper(todoWindow).Handle;
+                cachedTodoHwnd = thwnd;
+                int exStyle = GetWindowLong(thwnd, GWL_EXSTYLE);
+                SetWindowLong(thwnd, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+                AttachToDesktopShell(thwnd);
+                HwndSource src = HwndSource.FromHwnd(thwnd);
+                if (src != null) src.AddHook(WndProc);
+                isTodoWindowInitialized = true;
+                FitTodoHeightToContent();
+            };
+
+            todoWindow.StateChanged += (s, e) =>
+            {
+                if (todoWindow.WindowState == WindowState.Minimized)
+                    todoWindow.WindowState = WindowState.Normal;
+            };
+
+            BuildTodoWidgetUi();
+            ApplyTodoWidgetTheme();
+            RebuildTodoWidgetList();
+            UpdateTodoWidgetVisibility();
+        }
+
+        private void BuildTodoWidgetUi()
+        {
+            todoOuterBorder = new Border
+            {
+                CornerRadius = new CornerRadius(16),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(2),
+                Padding = new Thickness(13, 10, 13, 10)
+            };
+
+            Grid rootGrid = new Grid();
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            Grid hdr = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = L("✓ Yapılacaklar", "✓ To-Do List"),
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 11.5,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 6, 0)
+            });
+
+            Border badgeBg = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Background = HexBrush("#2A221D"),
+                BorderBrush = HexBrush("#463932"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(6, 1, 6, 1),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            txtTodoCountBadge = new TextBlock
+            {
+                Text = "0",
+                Foreground = HexBrush(accentColorHex),
+                FontSize = 9.5,
+                FontWeight = FontWeights.Bold
+            };
+            badgeBg.Child = txtTodoCountBadge;
+            titleStack.Children.Add(badgeBg);
+            Grid.SetColumn(titleStack, 0);
+            hdr.Children.Add(titleStack);
+
+            StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Tag = "Interactive" };
+
+            Button btnTodoQuickAdd = CreateStyledIconButton("#26201D", "Transparent", L("Yeni Görev Ekle", "Add New Task"));
+            btnTodoQuickAdd.Width = 22;
+            btnTodoQuickAdd.Height = 22;
+            btnTodoQuickAdd.Margin = new Thickness(0, 0, 3, 0);
+            btnTodoQuickAdd.Content = new TextBlock { Text = "+", Foreground = HexBrush(accentColorHex), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnTodoQuickAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
+            rightBtns.Children.Add(btnTodoQuickAdd);
+
+            Button btnTodoHistory = CreateStyledIconButton("#26201D", "Transparent", L("Tamamlanan Görev Geçmişi", "Completed Task History"));
+            btnTodoHistory.Width = 22;
+            btnTodoHistory.Height = 22;
+            btnTodoHistory.Margin = new Thickness(0, 0, 3, 0);
+            btnTodoHistory.Content = new TextBlock { Text = "🕒", Foreground = HexBrush("#C7B9AE"), FontSize = 10.5 };
+            btnTodoHistory.Click += (s, e) => OpenTodoEditorWindow(null, 1);
+            rightBtns.Children.Add(btnTodoHistory);
+
+            btnTodoLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Sabit / Taşınabilir Modu Değiştir", "Toggle Fixed / Draggable Mode"));
+            btnTodoLockDrag.Width = 22;
+            btnTodoLockDrag.Height = 22;
+            btnTodoLockDrag.Click += (s, e) => ToggleDraggableMode();
+            rightBtns.Children.Add(btnTodoLockDrag);
+
+            Grid.SetColumn(rightBtns, 1);
+            hdr.Children.Add(rightBtns);
+            Grid.SetRow(hdr, 0);
+            rootGrid.Children.Add(hdr);
+
+            todoListScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                PanningMode = PanningMode.VerticalOnly,
+                Tag = "Interactive"
+            };
+            ApplyThinDarkScrollBarStyle(todoListScroll);
+            todoListPanel = new StackPanel { Orientation = Orientation.Vertical };
+            todoListScroll.Content = todoListPanel;
+            Grid.SetRow(todoListScroll, 1);
+            rootGrid.Children.Add(todoListScroll);
+
+            todoResizeGrip = new Border
+            {
+                Width = 12,
+                Height = 12,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, -8, -4),
+                Visibility = isDraggable ? Visibility.Visible : Visibility.Collapsed,
+                Child = new TextBlock { Text = "◢", FontSize = 9, Foreground = HexBrush("#8C7A6B") }
+            };
+            Grid.SetRow(todoResizeGrip, 1);
+            rootGrid.Children.Add(todoResizeGrip);
+
+            todoOuterBorder.Child = rootGrid;
+            todoWindow.Content = todoOuterBorder;
+            UpdateDraggableButtonUi();
+        }
+
+        private void ApplyTodoWidgetTheme()
+        {
+            if (todoOuterBorder == null) return;
+            try
+            {
+                Color accent = ParseColor(accentColorHex);
+                byte mainAlpha = (byte)Math.Round((bgOpacityPercent / 100.0) * 255.0);
+                Color darkTop = BlendColors(Color.FromRgb(22, 19, 17), accent, 0.08, mainAlpha);
+                Color darkBottom = BlendColors(Color.FromRgb(28, 24, 21), accent, 0.12, mainAlpha);
+                Color outerBorderCol = BlendColors(Color.FromRgb(56, 48, 42), accent, 0.35, 220);
+
+                LinearGradientBrush grad = new LinearGradientBrush(darkTop, darkBottom, new Point(0, 0), new Point(0, 1));
+                grad.Freeze();
+                todoOuterBorder.Background = grad;
+
+                SolidColorBrush ob = new SolidColorBrush(outerBorderCol);
+                ob.Freeze();
+                todoOuterBorder.BorderBrush = ob;
+
+                if (txtTodoCountBadge != null) txtTodoCountBadge.Foreground = HexBrush(accentColorHex);
+                if (todoListScroll != null) ApplyThinDarkScrollBarStyle(todoListScroll);
+                RebuildTodoWidgetList();
+            }
+            catch { }
+        }
+
+        private void UpdateTodoWidgetVisibility()
+        {
+            if (todoWindow == null) return;
+            int activeCount = GetActiveTodoCount();
+            bool shouldShow = (todoWidgetMode == 1) || (todoWidgetMode == 0 && activeCount > 0);
+            if (shouldShow)
+            {
+                if (todoWindow.Visibility != Visibility.Visible)
+                {
+                    todoWindow.Show();
+                    if (cachedTodoHwnd != IntPtr.Zero)
+                        SendWidgetToDesktopBottom(cachedTodoHwnd);
+                }
+                FitTodoHeightToContent();
+            }
+            else
+            {
+                if (todoWindow.Visibility == Visibility.Visible)
+                {
+                    todoWindow.Hide();
+                }
+            }
+        }
+
+        private void FitTodoHeightToContent()
+        {
+            if (todoWindow == null || todoListPanel == null || todoWindow.Visibility != Visibility.Visible) return;
+            if (todoUserResizedHeight) return;
+
+            todoWindow.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    if (todoWindow == null || todoListPanel == null || todoWindow.Visibility != Visibility.Visible) return;
+                    double innerW = Math.Max(180.0, todoWindow.Width - 32.0);
+                    todoListPanel.Measure(new Size(innerW, double.PositiveInfinity));
+                    double desired = 60.0 + todoListPanel.DesiredSize.Height;
+                    double clamped = Math.Max(114.0, Math.Min(420.0, Math.Ceiling(desired)));
+                    if (Math.Abs(todoWindow.Height - clamped) >= 2.0)
+                    {
+                        todoIsInternalHeightUpdate = true;
+                        todoWindow.Height = clamped;
+                        todoIsInternalHeightUpdate = false;
+                        savedTodoHeight = clamped;
+                    }
+                }
+                catch { todoIsInternalHeightUpdate = false; }
+            }), DispatcherPriority.Loaded);
+        }
+
+        private void RebuildTodoWidgetList()
+        {
+            if (todoListPanel == null) return;
+            try
+            {
+                todoListPanel.Children.Clear();
+
+                List<TodoItem> active = new List<TodoItem>();
+                for (int i = 0; i < todoItems.Count; i++)
+                {
+                    if (!todoItems[i].IsCompleted) active.Add(todoItems[i]);
+                }
+                active.Sort(CompareActiveTodos);
+
+                if (txtTodoCountBadge != null)
+                {
+                    txtTodoCountBadge.Text = active.Count.ToString();
+                }
+
+                if (active.Count == 0)
+                {
+                    Border emptyCard = new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = HexBrush("#66221C18"),
+                        BorderBrush = HexBrush("#362C26"),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 12, 10, 12),
+                        Tag = "Interactive"
+                    };
+                    Grid eg = new Grid();
+                    eg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    eg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    eg.Children.Add(new TextBlock
+                    {
+                        Text = L("Her şey tamam ✓", "All caught up ✓"),
+                        Foreground = HexBrush("#9E8E82"),
+                        FontSize = 11.5,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    Button btnEmptyAdd = CreateStyledIconButton("#38281E", accentColorHex, L("Yeni görev ekle", "Add new task"));
+                    btnEmptyAdd.Padding = new Thickness(9, 4, 9, 4);
+                    btnEmptyAdd.Content = new TextBlock { Text = L("+ Görev", "+ Task"), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold };
+                    btnEmptyAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
+                    Grid.SetColumn(btnEmptyAdd, 1);
+                    eg.Children.Add(btnEmptyAdd);
+                    emptyCard.Child = eg;
+                    todoListPanel.Children.Add(emptyCard);
+                    FitTodoHeightToContent();
+                    return;
+                }
+
+                byte cardAlpha = (byte)Math.Round((Math.Min(100, Math.Max(40, bgOpacityPercent * 0.78)) / 100.0) * 255.0);
+                for (int i = 0; i < active.Count; i++)
+                {
+                    TodoItem item = active[i];
+                    string priHex = GetTodoPriorityColorHex(item.Priority);
+                    Color priCol = ParseColor(priHex);
+                    string priLabel = GetTodoPriorityLabel(item.Priority);
+                    string createdStr = item.CreatedTicks > 0
+                        ? new DateTime(item.CreatedTicks, DateTimeKind.Utc).ToLocalTime().ToString("dd MMM HH:mm")
+                        : "";
+
+                    Border rowCard = new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = new SolidColorBrush(BlendColors(Color.FromRgb(34, 29, 26), priCol, 0.14, cardAlpha)),
+                        BorderBrush = new SolidColorBrush(BlendColors(Color.FromRgb(64, 54, 48), priCol, 0.42, 180)),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(8, 7, 7, 7),
+                        Margin = new Thickness(0, 0, 0, i == active.Count - 1 ? 0 : 6),
+                        ToolTip = string.Format(L("{0} • Eklendi: {1}", "{0} • Added: {1}"), priLabel, createdStr)
+                    };
+
+                    Grid rowGrid = new Grid();
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    SolidColorBrush priBrush = new SolidColorBrush(priCol);
+                    priBrush.Freeze();
+
+                    Border priStripe = new Border
+                    {
+                        Width = 3.5,
+                        MinHeight = 18,
+                        CornerRadius = new CornerRadius(2),
+                        Background = priBrush,
+                        Margin = new Thickness(0, 1, 7, 1)
+                    };
+                    Grid.SetColumn(priStripe, 0);
+                    rowGrid.Children.Add(priStripe);
+
+                    Button btnDone = new Button
+                    {
+                        Width = 18,
+                        Height = 18,
+                        Margin = new Thickness(0, 1, 8, 0),
+                        VerticalAlignment = VerticalAlignment.Top,
+                        Cursor = Cursors.Hand,
+                        Background = HexBrush("#1C1714"),
+                        BorderBrush = priBrush,
+                        BorderThickness = new Thickness(1.5),
+                        ToolTip = L("Tamamlandı olarak işaretle", "Mark as completed"),
+                        Tag = "Interactive"
+                    };
+                    ControlTemplate chkTpl = new ControlTemplate(typeof(Button));
+                    FrameworkElementFactory bdFact = new FrameworkElementFactory(typeof(Border));
+                    bdFact.SetValue(Border.CornerRadiusProperty, new CornerRadius(9));
+                    bdFact.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+                    bdFact.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+                    bdFact.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+                    FrameworkElementFactory cpFact = new FrameworkElementFactory(typeof(ContentPresenter));
+                    cpFact.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+                    cpFact.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+                    bdFact.AppendChild(cpFact);
+                    chkTpl.VisualTree = bdFact;
+                    btnDone.Template = chkTpl;
+
+                    TextBlock chkGlyph = new TextBlock
+                    {
+                        Text = "",
+                        Foreground = Brushes.White,
+                        FontSize = 10,
+                        FontWeight = FontWeights.Bold,
+                        Margin = new Thickness(0, -1, 0, 0)
+                    };
+                    btnDone.Content = chkGlyph;
+                    btnDone.MouseEnter += (s, e) =>
+                    {
+                        btnDone.Background = priBrush;
+                        chkGlyph.Text = "✓";
+                    };
+                    btnDone.MouseLeave += (s, e) =>
+                    {
+                        btnDone.Background = HexBrush("#1C1714");
+                        chkGlyph.Text = "";
+                    };
+                    btnDone.Click += (s, e) => CompleteTodoItem(item);
+                    Grid.SetColumn(btnDone, 1);
+                    rowGrid.Children.Add(btnDone);
+
+                    TextBlock txtTask = new TextBlock
+                    {
+                        Text = item.Text ?? "",
+                        Foreground = HexBrush("#FAF6F2"),
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.Medium,
+                        TextWrapping = TextWrapping.Wrap,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 4, 0)
+                    };
+                    Grid.SetColumn(txtTask, 2);
+                    rowGrid.Children.Add(txtTask);
+
+                    StackPanel actBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top, Tag = "Interactive" };
+                    Button btnEdit = CreateStyledIconButton("Transparent", "Transparent", L("Görevi düzenle", "Edit task"));
+                    btnEdit.Width = 19;
+                    btnEdit.Height = 19;
+                    btnEdit.Padding = new Thickness(0);
+                    btnEdit.Content = new TextBlock { Text = "✎", Foreground = HexBrush("#A8988C"), FontSize = 10.5 };
+                    btnEdit.Click += (s, e) => OpenTodoEditorWindow(item, 0);
+                    actBtns.Children.Add(btnEdit);
+
+                    Button btnDel = CreateStyledIconButton("Transparent", "Transparent", L("Görevi sil", "Delete task"));
+                    btnDel.Width = 19;
+                    btnDel.Height = 19;
+                    btnDel.Padding = new Thickness(0);
+                    btnDel.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#9E8E82"), FontSize = 10 };
+                    btnDel.Click += (s, e) => DeleteTodoItem(item);
+                    actBtns.Children.Add(btnDel);
+
+                    Grid.SetColumn(actBtns, 3);
+                    rowGrid.Children.Add(actBtns);
+
+                    rowCard.Child = rowGrid;
+                    todoListPanel.Children.Add(rowCard);
+                }
+
+                FitTodoHeightToContent();
+            }
+            catch { }
+        }
+
+        private void OpenTodoEditorWindow(TodoItem editItem, int initialTab)
+        {
+            if (todoEditorWindow != null)
+            {
+                try { todoEditorWindow.Close(); } catch { }
+                todoEditorWindow = null;
+            }
+
+            bool isEditMode = (editItem != null);
+            int activeTab = (isEditMode ? 0 : Math.Max(0, Math.Min(1, initialTab)));
+            int selectedPriority = isEditMode ? editItem.Priority : 1;
+
+            todoEditorWindow = new Window
+            {
+                Title = isEditMode ? L("Görevi Düzenle", "Edit Task") : L("Yapılacaklar (To-Do List)", "To-Do List"),
+                Width = 455,
+                Height = 395,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                ResizeMode = ResizeMode.NoResize,
+                Topmost = true,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            TextOptions.SetTextFormattingMode(todoEditorWindow, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(todoEditorWindow, TextRenderingMode.ClearType);
+            Program.TryApplyWindowIcon(todoEditorWindow);
+
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(15),
+                Background = HexBrush("#F71B1613"),
+                BorderBrush = HexBrush(accentColorHex),
+                BorderThickness = new Thickness(1.5),
+                Padding = new Thickness(16, 14, 16, 14),
+                Margin = new Thickness(8)
+            };
+            card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.72 };
+
+            Grid root = new Grid();
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+
+            Grid hdr = new Grid { Margin = new Thickness(0, 0, 0, 10), Background = Brushes.Transparent, Cursor = Cursors.SizeAll };
+            hdr.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { todoEditorWindow.DragMove(); } catch { }
+                }
+            };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel hdrLeft = new StackPanel();
+            hdrLeft.Children.Add(new TextBlock
+            {
+                Text = isEditMode ? L("✎ Görevi Düzenle", "✎ Edit Task") : L("✓ Yapılacaklar (To-Do)", "✓ To-Do List"),
+                Foreground = HexBrush("#FAF6F2"),
+                FontSize = 14.5,
+                FontWeight = FontWeights.Bold
+            });
+            hdrLeft.Children.Add(new TextBlock
+            {
+                Text = L("Öncelik sırasına göre düzenli listele ve tamamlananları arşivle", "Organize tasks by priority tier and archive completed items"),
+                Foreground = HexBrush("#9E8E82"),
+                FontSize = 10.5,
+                Margin = new Thickness(0, 1, 0, 0)
+            });
+            Grid.SetColumn(hdrLeft, 0);
+            hdr.Children.Add(hdrLeft);
+
+            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat (Esc)", "Close (Esc)"));
+            btnClose.Padding = new Thickness(9, 4, 9, 4);
+            btnClose.VerticalAlignment = VerticalAlignment.Top;
+            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Click += (s, e) => todoEditorWindow.Close();
+            Grid.SetColumn(btnClose, 1);
+            hdr.Children.Add(btnClose);
+            Grid.SetRow(hdr, 0);
+            root.Children.Add(hdr);
+
+            UniformGrid tabBar = new UniformGrid { Columns = isEditMode ? 1 : 2, Margin = new Thickness(0, 0, 0, 10) };
+            Button btnTabEdit = CreateStretchSettingsButton("#26201D", "#3E322B", L("Yeni görev ekle", "Add new task"));
+            btnTabEdit.Padding = new Thickness(8, 6, 8, 6);
+            btnTabEdit.Margin = new Thickness(0, 0, isEditMode ? 0 : 4, 0);
+            TextBlock tbTabEdit = new TextBlock { Text = isEditMode ? L("✎ Görevi Düzenle", "✎ Edit Task") : L("➕ Görev Ekle", "➕ Add Task"), FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            btnTabEdit.Content = tbTabEdit;
+            tabBar.Children.Add(btnTabEdit);
+
+            Button btnTabHistory = CreateStretchSettingsButton("#26201D", "#3E322B", L("Tamamlanan görev geçmişi ve geri alma", "Completed task archive & undo"));
+            btnTabHistory.Padding = new Thickness(8, 6, 8, 6);
+            btnTabHistory.Margin = new Thickness(4, 0, 0, 0);
+            TextBlock tbTabHistory = new TextBlock { Text = L("✅ Tamamlananlar", "✅ Completed"), FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            btnTabHistory.Content = tbTabHistory;
+            if (!isEditMode) tabBar.Children.Add(btnTabHistory);
+            Grid.SetRow(tabBar, 1);
+            root.Children.Add(tabBar);
+
+            Grid bodyHost = new Grid();
+            Grid.SetRow(bodyHost, 2);
+            root.Children.Add(bodyHost);
+
+            Grid formPanel = new Grid();
+            formPanel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            formPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            StackPanel formFields = new StackPanel();
+            formFields.Children.Add(new TextBlock
+            {
+                Text = L("Yapılacak Görev", "Task Description"),
+                Foreground = HexBrush("#C7B9AE"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 5)
+            });
+
+            Grid txtHost = new Grid { Margin = new Thickness(0, 0, 0, 12) };
+            TextBox txtTaskInput = new TextBox
+            {
+                Text = isEditMode ? (editItem.Text ?? "") : "",
+                Height = 68,
+                AcceptsReturn = false,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Background = HexBrush("#161210"),
+                Foreground = HexBrush("#FAF6F2"),
+                CaretBrush = HexBrush(accentColorHex),
+                BorderBrush = HexBrush("#463932"),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(10, 8, 10, 8),
+                FontSize = 12,
+                VerticalContentAlignment = VerticalAlignment.Top
+            };
+            TextBlock txtPlaceholder = new TextBlock
+            {
+                Text = L("Ne yapman gerekiyor? (Enter ile kaydet, Esc ile kapat)", "What do you need to do? (Enter to save, Esc to close)"),
+                Foreground = HexBrush("#6E6057"),
+                FontSize = 11.5,
+                Margin = new Thickness(12, 9, 12, 9),
+                IsHitTestVisible = false,
+                TextWrapping = TextWrapping.Wrap,
+                Visibility = string.IsNullOrEmpty(txtTaskInput.Text) ? Visibility.Visible : Visibility.Collapsed
+            };
+            txtTaskInput.TextChanged += (s, e) =>
+            {
+                txtPlaceholder.Visibility = string.IsNullOrEmpty(txtTaskInput.Text) ? Visibility.Visible : Visibility.Collapsed;
+            };
+            txtHost.Children.Add(txtTaskInput);
+            txtHost.Children.Add(txtPlaceholder);
+            formFields.Children.Add(txtHost);
+
+            formFields.Children.Add(new TextBlock
+            {
+                Text = L("Önemlilik Derecesi", "Priority Tier"),
+                Foreground = HexBrush("#C7B9AE"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+
+            UniformGrid priGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 8) };
+            Button[] priBtns = new Button[3];
+            Border[] priDots = new Border[3];
+            TextBlock[] priTitles = new TextBlock[3];
+            string[] priSubs = { L("En üstte", "Top priority"), L("Standart", "Standard"), L("Alt sırada", "Low priority") };
+            for (int pi = 0; pi < 3; pi++)
+            {
+                int idx = pi;
+                Button pb = new Button
+                {
+                    Cursor = Cursors.Hand,
+                    Margin = new Thickness(pi == 0 ? 0 : 4, 0, pi == 2 ? 0 : 4, 0),
+                    Padding = new Thickness(8, 8, 8, 8),
+                    BorderThickness = new Thickness(1.3)
+                };
+                ControlTemplate ptpl = new ControlTemplate(typeof(Button));
+                FrameworkElementFactory pbd = new FrameworkElementFactory(typeof(Border));
+                pbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+                pbd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+                pbd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+                pbd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+                pbd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+                FrameworkElementFactory pcp = new FrameworkElementFactory(typeof(ContentPresenter));
+                pbd.AppendChild(pcp);
+                ptpl.VisualTree = pbd;
+                pb.Template = ptpl;
+
+                StackPanel ps = new StackPanel();
+                StackPanel topLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                Border dot = new Border { Width = 9, Height = 9, CornerRadius = new CornerRadius(4.5), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+                TextBlock pTitle = new TextBlock { Text = GetTodoPriorityLabel(idx), FontSize = 11, FontWeight = FontWeights.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
+                topLine.Children.Add(dot);
+                topLine.Children.Add(pTitle);
+                ps.Children.Add(topLine);
+                ps.Children.Add(new TextBlock { Text = priSubs[idx], Foreground = HexBrush("#8E7F74"), FontSize = 9.5, Margin = new Thickness(15, 2, 0, 0) });
+
+                pb.Content = ps;
+                priDots[pi] = dot;
+                priTitles[pi] = pTitle;
+                priBtns[pi] = pb;
+                priGrid.Children.Add(pb);
+            }
+            formFields.Children.Add(priGrid);
+            Grid.SetRow(formFields, 0);
+            formPanel.Children.Add(formFields);
+
+            Action syncPrioritySelectorUi = () =>
+            {
+                for (int pi = 0; pi < 3; pi++)
+                {
+                    string hex = GetTodoPriorityColorHex(pi);
+                    Color pc = ParseColor(hex);
+                    bool sel = (selectedPriority == pi);
+                    SolidColorBrush dotBr = new SolidColorBrush(pc);
+                    dotBr.Freeze();
+                    priDots[pi].Background = dotBr;
+                    priBtns[pi].Background = new SolidColorBrush(BlendColors(Color.FromRgb(26, 21, 18), pc, sel ? 0.25 : 0.06, 240));
+                    priBtns[pi].BorderBrush = sel ? dotBr : HexBrush("#3A2F29");
+                    priTitles[pi].Foreground = HexBrush(sel ? "#FAF6F2" : "#C7B9AE");
+                }
+            };
+            for (int pi = 0; pi < 3; pi++)
+            {
+                int idx = pi;
+                priBtns[pi].Click += (s, e) =>
+                {
+                    selectedPriority = idx;
+                    syncPrioritySelectorUi();
+                    txtTaskInput.Focus();
+                };
+            }
+            syncPrioritySelectorUi();
+
+            Grid formFooter = new Grid();
+            formFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            formFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            formFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            formFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Button btnDel = CreateStyledIconButton("#2A181B", "#7F1D1D", L("Görevi sil", "Delete task"));
+            btnDel.Padding = new Thickness(10, 6, 10, 6);
+            btnDel.Visibility = isEditMode ? Visibility.Visible : Visibility.Collapsed;
+            btnDel.Content = new TextBlock { Text = L("🗑 Sil", "🗑 Delete"), Foreground = HexBrush("#FCA5A5"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnDel.Click += (s, e) =>
+            {
+                if (editItem != null) DeleteTodoItem(editItem);
+                try { todoEditorWindow.Close(); } catch { }
+            };
+            Grid.SetColumn(btnDel, 0);
+            formFooter.Children.Add(btnDel);
+
+            Button btnCancel = CreateStyledIconButton("#26201D", "#463932", L("İptal", "Cancel"));
+            btnCancel.Padding = new Thickness(12, 6, 12, 6);
+            btnCancel.Margin = new Thickness(0, 0, 8, 0);
+            btnCancel.Content = new TextBlock { Text = L("İptal", "Cancel"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            btnCancel.Click += (s, e) => todoEditorWindow.Close();
+            Grid.SetColumn(btnCancel, 2);
+            formFooter.Children.Add(btnCancel);
+
+            Button btnSave = CreateStyledIconButton("#38281E", accentColorHex, L("Görevi kaydet (Enter)", "Save task (Enter)"));
+            btnSave.Padding = new Thickness(14, 6, 14, 6);
+            btnSave.Content = new TextBlock { Text = isEditMode ? L("✓ Güncelle", "✓ Update") : L("✓ Ekle", "✓ Add"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold };
+            Grid.SetColumn(btnSave, 3);
+            formFooter.Children.Add(btnSave);
+
+            Action commitTodo = () =>
+            {
+                string val = txtTaskInput.Text == null ? "" : txtTaskInput.Text.Trim();
+                if (string.IsNullOrEmpty(val))
+                {
+                    ShowToast(L("Lütfen bir görev açıklaması yazın", "Please enter a task description"));
+                    txtTaskInput.Focus();
+                    return;
+                }
+                if (isEditMode)
+                {
+                    UpdateTodoItem(editItem, val, selectedPriority);
+                }
+                else
+                {
+                    AddTodoItem(val, selectedPriority);
+                }
+                try { todoEditorWindow.Close(); } catch { }
+            };
+            btnSave.Click += (s, e) => commitTodo();
+
+            Grid.SetRow(formFooter, 1);
+            formPanel.Children.Add(formFooter);
+
+            ScrollViewer histScroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                PanningMode = PanningMode.VerticalOnly,
+                Padding = new Thickness(0, 0, 4, 0)
+            };
+            ApplyThinDarkScrollBarStyle(histScroll);
+            StackPanel histListPanel = new StackPanel();
+            histScroll.Content = histListPanel;
+
+            Action rebuildHistoryList = () =>
+            {
+                List<TodoItem> completed = new List<TodoItem>();
+                for (int i = 0; i < todoItems.Count; i++)
+                {
+                    if (todoItems[i].IsCompleted) completed.Add(todoItems[i]);
+                }
+                completed.Sort((a, b) => b.CompletedTicks.CompareTo(a.CompletedTicks));
+
+                tbTabHistory.Text = string.Format(L("✅ Tamamlananlar ({0})", "✅ Completed ({0})"), completed.Count);
+                histListPanel.Children.Clear();
+
+                if (completed.Count == 0)
+                {
+                    Border emptyBox = new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = HexBrush("#161210"),
+                        BorderBrush = HexBrush("#2C2420"),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(14, 24, 14, 24),
+                        Margin = new Thickness(0, 8, 0, 0)
+                    };
+                    emptyBox.Child = new TextBlock
+                    {
+                        Text = L("Henüz tamamlanmış görev bulunmuyor.", "No completed tasks yet."),
+                        Foreground = HexBrush("#8E7F74"),
+                        FontSize = 11.5,
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    };
+                    histListPanel.Children.Add(emptyBox);
+                    return;
+                }
+
+                string[] monthsShort = IsEn
+                    ? new string[] { "", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
+                    : new string[] { "", "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara" };
+                for (int i = 0; i < completed.Count; i++)
+                {
+                    TodoItem cItem = completed[i];
+                    string priHex = GetTodoPriorityColorHex(cItem.Priority);
+                    Color priCol = ParseColor(priHex);
+                    DateTime compLocal = cItem.CompletedTicks > 0
+                        ? new DateTime(cItem.CompletedTicks, DateTimeKind.Utc).ToLocalTime()
+                        : DateTime.Now;
+                    string compStr = string.Format("{0} {1} {2} • {3:HH:mm}", compLocal.Day, monthsShort[compLocal.Month], compLocal.Year, compLocal);
+
+                    Border row = new Border
+                    {
+                        CornerRadius = new CornerRadius(9),
+                        Background = HexBrush("#221C18"),
+                        BorderBrush = HexBrush("#362C26"),
+                        BorderThickness = new Thickness(1),
+                        Padding = new Thickness(10, 7, 8, 7),
+                        Margin = new Thickness(0, 0, 0, 6)
+                    };
+                    Grid rg = new Grid();
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    Border dot = new Border
+                    {
+                        Width = 8,
+                        Height = 8,
+                        CornerRadius = new CornerRadius(4),
+                        Background = new SolidColorBrush(priCol),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 8, 0),
+                        ToolTip = GetTodoPriorityLabel(cItem.Priority)
+                    };
+                    Grid.SetColumn(dot, 0);
+                    rg.Children.Add(dot);
+
+                    StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+                    textCol.Children.Add(new TextBlock
+                    {
+                        Text = cItem.Text ?? "",
+                        Foreground = HexBrush("#E6DDD6"),
+                        FontSize = 11.5,
+                        TextWrapping = TextWrapping.Wrap
+                    });
+                    textCol.Children.Add(new TextBlock
+                    {
+                        Text = string.Format("{0} • {1}", GetTodoPriorityLabel(cItem.Priority), compStr),
+                        Foreground = HexBrush("#8E7F74"),
+                        FontSize = 9.5,
+                        Margin = new Thickness(0, 2, 0, 0)
+                    });
+                    Grid.SetColumn(textCol, 1);
+                    rg.Children.Add(textCol);
+
+                    StackPanel hBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    Button btnUndo = CreateStyledIconButton("#2E241E", "#4A3C34", L("Görevi tekrar aktif listeye al", "Restore task to active list"));
+                    btnUndo.Padding = new Thickness(7, 3, 7, 3);
+                    btnUndo.Margin = new Thickness(0, 0, 4, 0);
+                    btnUndo.Content = new TextBlock { Text = L("↩ Geri Al", "↩ Undo"), Foreground = HexBrush("#FAF6F2"), FontSize = 10, FontWeight = FontWeights.SemiBold };
+                    btnUndo.Click += (s, e) => UncompleteTodoItem(cItem);
+                    hBtns.Children.Add(btnUndo);
+
+                    Button btnDelHist = CreateStyledIconButton("#2A181B", "#52252A", L("Geçmişten kalıcı sil", "Permanently delete from history"));
+                    btnDelHist.Width = 22;
+                    btnDelHist.Height = 22;
+                    btnDelHist.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#FCA5A5"), FontSize = 10 };
+                    btnDelHist.Click += (s, e) => DeleteTodoItem(cItem);
+                    hBtns.Children.Add(btnDelHist);
+
+                    Grid.SetColumn(hBtns, 2);
+                    rg.Children.Add(hBtns);
+
+                    row.Child = rg;
+                    histListPanel.Children.Add(row);
+                }
+            };
+
+            bodyHost.Children.Add(formPanel);
+            bodyHost.Children.Add(histScroll);
+
+            Action syncTabUi = () =>
+            {
+                bool onForm = (activeTab == 0);
+                formPanel.Visibility = onForm ? Visibility.Visible : Visibility.Collapsed;
+                histScroll.Visibility = onForm ? Visibility.Collapsed : Visibility.Visible;
+
+                btnTabEdit.Background = HexBrush(onForm ? "#38281E" : "#1D1815");
+                btnTabEdit.BorderBrush = HexBrush(onForm ? accentColorHex : "#3E322B");
+                tbTabEdit.Foreground = HexBrush(onForm ? "#FAF6F2" : "#9E8E82");
+
+                btnTabHistory.Background = HexBrush(!onForm ? "#38281E" : "#1D1815");
+                btnTabHistory.BorderBrush = HexBrush(!onForm ? accentColorHex : "#3E322B");
+                tbTabHistory.Foreground = HexBrush(!onForm ? "#FAF6F2" : "#9E8E82");
+
+                if (onForm)
+                {
+                    txtTaskInput.Focus();
+                    txtTaskInput.CaretIndex = txtTaskInput.Text.Length;
+                }
+            };
+
+            btnTabEdit.Click += (s, e) => { activeTab = 0; syncTabUi(); };
+            btnTabHistory.Click += (s, e) => { activeTab = 1; rebuildHistoryList(); syncTabUi(); };
+
+            refreshTodoEditorAction = () =>
+            {
+                syncPrioritySelectorUi();
+                rebuildHistoryList();
+            };
+
+            todoEditorWindow.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape)
+                {
+                    todoEditorWindow.Close();
+                    e.Handled = true;
+                }
+                else if (e.Key == Key.Enter && activeTab == 0)
+                {
+                    commitTodo();
+                    e.Handled = true;
+                }
+            };
+
+            card.Child = root;
+            todoEditorWindow.Content = card;
+            todoEditorWindow.Closed += (s, e) =>
+            {
+                refreshTodoEditorAction = null;
+                todoEditorWindow = null;
+            };
+
+            rebuildHistoryList();
+            syncTabUi();
+            todoEditorWindow.Show();
+            todoEditorWindow.Activate();
+            if (activeTab == 0)
+            {
+                txtTaskInput.Focus();
+                txtTaskInput.CaretIndex = txtTaskInput.Text.Length;
+            }
+        }
+
+        #endregion
     }
 }
