@@ -23,8 +23,8 @@ using Microsoft.Win32;
 using System.Device.Location;
 using System.Management;
 
-[assembly: System.Reflection.AssemblyVersion("3.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.2.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.2.1.0")]
 
 namespace OpenWidget
 {
@@ -3535,7 +3535,7 @@ namespace OpenWidget
 
     internal static class AppUpdater
     {
-        public const string CurrentVersion = "3.2";
+        public const string CurrentVersion = "3.2.1";
         public const string RepoOwner = "safeapricot";
         public const string RepoName = "openwidget-windows";
         public const string LatestRedirectUrl = "https://github.com/safeapricot/openwidget-windows/releases/latest";
@@ -4060,7 +4060,7 @@ namespace OpenWidget
     <Setter Property='Template'>
         <Setter.Value>
             <ControlTemplate TargetType='{{x:Type ScrollBar}}'>
-                <Border Background='#261A1411' CornerRadius='2.5' Width='5'>
+                <Border Background='#26000000' CornerRadius='2.5' Width='5'>
                     <Track x:Name='PART_Track' IsDirectionReversed='True'>
                         <Track.DecreaseRepeatButton>
                             <RepeatButton Command='ScrollBar.PageUpCommand' Opacity='0' Focusable='False'/>
@@ -4087,6 +4087,907 @@ namespace OpenWidget
                 sv.Resources[typeof(ScrollBar)] = sbStyle;
             }
             catch { }
+        }
+
+        public static Window ActiveColorPickerWindow;
+
+        public static T BindRes<T>(T fe, DependencyProperty prop, string key) where T : FrameworkElement
+        {
+            if (fe != null && prop != null && !string.IsNullOrEmpty(key))
+            {
+                fe.SetResourceReference(prop, key);
+            }
+            return fe;
+        }
+
+        public static Brush GetAppBrush(string key, string fallbackHex)
+        {
+            try
+            {
+                if (Application.Current != null && Application.Current.Resources.Contains(key))
+                {
+                    Brush res = Application.Current.Resources[key] as Brush;
+                    if (res != null) return res;
+                }
+            }
+            catch { }
+            return HexBrushStatic(fallbackHex);
+        }
+
+        public static Color ParseColorStatic(string hex)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(hex))
+                {
+                    object parsed = ColorConverter.ConvertFromString(hex.Trim());
+                    if (parsed is Color) return (Color)parsed;
+                }
+            }
+            catch { }
+            return Color.FromRgb(226, 146, 92);
+        }
+
+        public static Color BlendColorsStatic(Color baseColor, Color tint, double tintRatio, byte alpha)
+        {
+            byte r = (byte)Math.Max(0, Math.Min(255, baseColor.R * (1.0 - tintRatio) + tint.R * tintRatio));
+            byte g = (byte)Math.Max(0, Math.Min(255, baseColor.G * (1.0 - tintRatio) + tint.G * tintRatio));
+            byte b = (byte)Math.Max(0, Math.Min(255, baseColor.B * (1.0 - tintRatio) + tint.B * tintRatio));
+            return Color.FromArgb(alpha, r, g, b);
+        }
+
+        private static readonly Dictionary<string, SolidColorBrush> staticBrushCache = new Dictionary<string, SolidColorBrush>(StringComparer.OrdinalIgnoreCase);
+
+        public static Brush HexBrushStatic(string hex)
+        {
+            if (string.IsNullOrWhiteSpace(hex)) hex = "#E2925C";
+            SolidColorBrush b;
+            if (!staticBrushCache.TryGetValue(hex, out b))
+            {
+                try
+                {
+                    b = (SolidColorBrush)new BrushConverter().ConvertFromString(hex);
+                }
+                catch
+                {
+                    b = new SolidColorBrush(Color.FromRgb(226, 146, 92));
+                }
+                if (b != null && b.CanFreeze) b.Freeze();
+                staticBrushCache[hex] = b;
+            }
+            return b;
+        }
+
+        public static Color HsvToRgb(double h, double s, double v)
+        {
+            double hh = h % 360.0;
+            if (hh < 0) hh += 360.0;
+            double c = v * s;
+            double x = c * (1.0 - Math.Abs(((hh / 60.0) % 2.0) - 1.0));
+            double m = v - c;
+            double r1 = 0, g1 = 0, b1 = 0;
+
+            if (hh < 60) { r1 = c; g1 = x; b1 = 0; }
+            else if (hh < 120) { r1 = x; g1 = c; b1 = 0; }
+            else if (hh < 180) { r1 = 0; g1 = c; b1 = x; }
+            else if (hh < 240) { r1 = 0; g1 = x; b1 = c; }
+            else if (hh < 300) { r1 = x; g1 = 0; b1 = c; }
+            else { r1 = c; g1 = 0; b1 = x; }
+
+            byte r = (byte)Math.Round(Math.Max(0, Math.Min(255, (r1 + m) * 255.0)));
+            byte g = (byte)Math.Round(Math.Max(0, Math.Min(255, (g1 + m) * 255.0)));
+            byte b = (byte)Math.Round(Math.Max(0, Math.Min(255, (b1 + m) * 255.0)));
+            return Color.FromRgb(r, g, b);
+        }
+
+        public static void RgbToHsv(byte r, byte g, byte b, out double h, out double s, out double v)
+        {
+            double rd = r / 255.0;
+            double gd = g / 255.0;
+            double bd = b / 255.0;
+            double max = Math.Max(rd, Math.Max(gd, bd));
+            double min = Math.Min(rd, Math.Min(gd, bd));
+            double delta = max - min;
+
+            h = 0;
+            if (delta > 0.0001)
+            {
+                if (max == rd) h = 60.0 * (((gd - bd) / delta) % 6.0);
+                else if (max == gd) h = 60.0 * (((bd - rd) / delta) + 2.0);
+                else h = 60.0 * (((rd - gd) / delta) + 4.0);
+                if (h < 0) h += 360.0;
+            }
+            s = max <= 0.0001 ? 0 : delta / max;
+            v = max;
+        }
+
+        private static void EnsureFallbackPickerResources()
+        {
+            if (Application.Current == null) return;
+            ResourceDictionary res = Application.Current.Resources;
+            if (res.Contains("SetWindowBg")) return;
+
+            res["SetWindowBg"] = HexBrushStatic("#F717171A");
+            res["SetAccentBorder"] = HexBrushStatic("#E2925C");
+            res["SetCardBg"] = HexBrushStatic("#5E222227");
+            res["SetCardBorder"] = HexBrushStatic("#7836363D");
+            res["SetActiveCardBg"] = HexBrushStatic("#78332820");
+            res["SetActiveBtnBg"] = HexBrushStatic("#FF4A3122");
+            res["SetBtnBg"] = HexBrushStatic("#6626262C");
+            res["SetBtnBorder"] = HexBrushStatic("#8842424A");
+            res["SetInputBg"] = HexBrushStatic("#C8141418");
+            res["SetShellBg"] = HexBrushStatic("#8C141418");
+            res["SetShellBorder"] = HexBrushStatic("#78323238");
+            res["SetMutedFg"] = HexBrushStatic("#FF9FA6B2");
+            res["AppTextPrimary"] = HexBrushStatic("#FFFAF9F7");
+            res["AppTextSecondary"] = HexBrushStatic("#FFDADCE2");
+            res["AppTextMuted"] = HexBrushStatic("#FFB0B5BF");
+            res["AppTextDim"] = HexBrushStatic("#FF838996");
+            res["AppAccentFg"] = HexBrushStatic("#FFE2925C");
+            res["AppSubBtnBg"] = HexBrushStatic("#70242429");
+            res["AppSubBtnBorder"] = HexBrushStatic("#823C3C44");
+            res["AppTrackBg"] = HexBrushStatic("#7828282E");
+            res["AppDividerBg"] = HexBrushStatic("#663A3A42");
+        }
+
+        private class ScreenEyedropperForm : System.Windows.Forms.Form
+        {
+            private System.Drawing.Bitmap screenBmp;
+            private System.Drawing.Rectangle virtBounds;
+            private System.Drawing.Point curCursor;
+            private bool isEn;
+            public string PickedHex { get; private set; }
+
+            public ScreenEyedropperForm(bool isEnMode)
+            {
+                isEn = isEnMode;
+                virtBounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+                screenBmp = new System.Drawing.Bitmap(Math.Max(1, virtBounds.Width), Math.Max(1, virtBounds.Height), System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(screenBmp))
+                {
+                    g.CopyFromScreen(virtBounds.Left, virtBounds.Top, 0, 0, virtBounds.Size, System.Drawing.CopyPixelOperation.SourceCopy);
+                }
+
+                this.FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
+                this.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                this.Bounds = virtBounds;
+                this.TopMost = true;
+                this.ShowInTaskbar = false;
+                this.DoubleBuffered = true;
+                this.Cursor = System.Windows.Forms.Cursors.Cross;
+                curCursor = System.Windows.Forms.Cursor.Position;
+            }
+
+            protected override void OnMouseMove(System.Windows.Forms.MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                curCursor = System.Windows.Forms.Cursor.Position;
+                this.Invalidate();
+            }
+
+            protected override void OnMouseDown(System.Windows.Forms.MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button == System.Windows.Forms.MouseButtons.Left)
+                {
+                    int px = Math.Max(0, Math.Min(screenBmp.Width - 1, System.Windows.Forms.Cursor.Position.X - virtBounds.Left));
+                    int py = Math.Max(0, Math.Min(screenBmp.Height - 1, System.Windows.Forms.Cursor.Position.Y - virtBounds.Top));
+                    System.Drawing.Color col = screenBmp.GetPixel(px, py);
+                    PickedHex = string.Format("#{0:X2}{1:X2}{2:X2}", col.R, col.G, col.B);
+                    this.DialogResult = System.Windows.Forms.DialogResult.OK;
+                    this.Close();
+                }
+                else
+                {
+                    this.DialogResult = System.Windows.Forms.DialogResult.Cancel;
+                    this.Close();
+                }
+            }
+
+            protected override void OnKeyDown(System.Windows.Forms.KeyEventArgs e)
+            {
+                base.OnKeyDown(e);
+                if (e.KeyCode == System.Windows.Forms.Keys.Escape)
+                {
+                    this.DialogResult = System.Windows.Forms.DialogResult.Cancel;
+                    this.Close();
+                }
+            }
+
+            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+            {
+                System.Drawing.Graphics g = e.Graphics;
+                g.DrawImageUnscaled(screenBmp, 0, 0);
+
+                int relX = curCursor.X - virtBounds.Left;
+                int relY = curCursor.Y - virtBounds.Top;
+                int px = Math.Max(0, Math.Min(screenBmp.Width - 1, relX));
+                int py = Math.Max(0, Math.Min(screenBmp.Height - 1, relY));
+                System.Drawing.Color sampled = screenBmp.GetPixel(px, py);
+                string hexStr = string.Format("#{0:X2}{1:X2}{2:X2}", sampled.R, sampled.G, sampled.B);
+
+                int cellSize = 14;
+                int gridCells = 9;
+                int loupeSize = cellSize * gridCells; // 126x126
+                int cardW = loupeSize + 16;
+                int cardH = loupeSize + 48;
+
+                int cardX = relX + 22;
+                int cardY = relY + 22;
+                if (cardX + cardW > virtBounds.Width - 10) cardX = relX - cardW - 18;
+                if (cardY + cardH > virtBounds.Height - 10) cardY = relY - cardH - 18;
+                if (cardX < 6) cardX = 6;
+                if (cardY < 6) cardY = 6;
+
+                using (System.Drawing.SolidBrush bg = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(236, 18, 18, 22)))
+                using (System.Drawing.Pen borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(220, sampled.R, sampled.G, sampled.B), 2f))
+                {
+                    g.FillRectangle(bg, cardX, cardY, cardW, cardH);
+                    g.DrawRectangle(borderPen, cardX, cardY, cardW, cardH);
+                }
+
+                int lx = cardX + 8;
+                int ly = cardY + 8;
+                int half = gridCells / 2;
+                for (int dy = -half; dy <= half; dy++)
+                {
+                    for (int dx = -half; dx <= half; dx++)
+                    {
+                        int sx = Math.Max(0, Math.Min(screenBmp.Width - 1, px + dx));
+                        int sy = Math.Max(0, Math.Min(screenBmp.Height - 1, py + dy));
+                        System.Drawing.Color pc = screenBmp.GetPixel(sx, sy);
+                        int rx = lx + (dx + half) * cellSize;
+                        int ry = ly + (dy + half) * cellSize;
+                        using (System.Drawing.SolidBrush pb = new System.Drawing.SolidBrush(pc))
+                        {
+                            g.FillRectangle(pb, rx, ry, cellSize, cellSize);
+                        }
+                        using (System.Drawing.Pen gp = new System.Drawing.Pen(System.Drawing.Color.FromArgb(55, 255, 255, 255), 1f))
+                        {
+                            g.DrawRectangle(gp, rx, ry, cellSize, cellSize);
+                        }
+                    }
+                }
+
+                int centerRx = lx + half * cellSize;
+                int centerRy = ly + half * cellSize;
+                using (System.Drawing.Pen cpDark = new System.Drawing.Pen(System.Drawing.Color.Black, 2.2f))
+                using (System.Drawing.Pen cpLight = new System.Drawing.Pen(System.Drawing.Color.White, 1.2f))
+                {
+                    g.DrawRectangle(cpDark, centerRx, centerRy, cellSize, cellSize);
+                    g.DrawRectangle(cpLight, centerRx, centerRy, cellSize, cellSize);
+                }
+
+                using (System.Drawing.SolidBrush swBr = new System.Drawing.SolidBrush(sampled))
+                using (System.Drawing.Pen swBorder = new System.Drawing.Pen(System.Drawing.Color.White, 1.2f))
+                {
+                    g.FillRectangle(swBr, lx, ly + loupeSize + 7, 16, 16);
+                    g.DrawRectangle(swBorder, lx, ly + loupeSize + 7, 16, 16);
+                }
+
+                using (System.Drawing.Font fHex = new System.Drawing.Font("Consolas", 9.5f, System.Drawing.FontStyle.Bold))
+                using (System.Drawing.Font fHint = new System.Drawing.Font("Segoe UI", 7.5f))
+                using (System.Drawing.SolidBrush txtBr = new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                using (System.Drawing.SolidBrush dimBr = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(185, 200, 210)))
+                {
+                    g.DrawString(hexStr, fHex, txtBr, lx + 22, ly + loupeSize + 6);
+                    string hintStr = isEn ? "Click: Pick • Esc: Cancel" : "Tıkla: Seç • Esc: İptal";
+                    g.DrawString(hintStr, fHint, dimBr, lx, ly + loupeSize + 25);
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && screenBmp != null)
+                {
+                    screenBmp.Dispose();
+                    screenBmp = null;
+                }
+                base.Dispose(disposing);
+            }
+        }
+
+        public static void ShowCustomColorPicker(
+            Window ownerWin,
+            bool isEn,
+            string title,
+            string initialHex,
+            Action<string> onApply,
+            Action<string> onLivePreview,
+            Action onCancelRevert,
+            Action<string> onToast)
+        {
+            if (ActiveColorPickerWindow != null)
+            {
+                try { ActiveColorPickerWindow.Close(); } catch { }
+                ActiveColorPickerWindow = null;
+            }
+
+            EnsureFallbackPickerResources();
+
+            Color startCol = ParseColorStatic(initialHex);
+            string origHex = string.Format("#{0:X2}{1:X2}{2:X2}", startCol.R, startCol.G, startCol.B);
+            double curH, curS, curV;
+            RgbToHsv(startCol.R, startCol.G, startCol.B, out curH, out curS, out curV);
+            if (curS <= 0.001) curS = 0.001;
+            string currentHex = origHex;
+            bool committed = false;
+            bool isSyncing = false;
+
+            Window pickerWin = new Window
+            {
+                Title = title,
+                Width = 415,
+                SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                ResizeMode = ResizeMode.NoResize,
+                Topmost = true,
+                ShowInTaskbar = false,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            if (ownerWin != null && ownerWin.IsLoaded && ownerWin.IsVisible)
+            {
+                pickerWin.Owner = ownerWin;
+                pickerWin.WindowStartupLocation = WindowStartupLocation.CenterOwner;
+            }
+            TextOptions.SetTextFormattingMode(pickerWin, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(pickerWin, TextRenderingMode.ClearType);
+            TryApplyWindowIcon(pickerWin);
+            ActiveColorPickerWindow = pickerWin;
+
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(15),
+                BorderThickness = new Thickness(1.5),
+                Padding = new Thickness(15, 13, 15, 14),
+                Margin = new Thickness(8)
+            };
+            BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
+            card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, Opacity = 0.72 };
+
+            StackPanel root = new StackPanel();
+
+            // Draggable Header
+            Grid hdr = new Grid { Margin = new Thickness(0, 0, 0, 10), Background = Brushes.Transparent, Cursor = Cursors.SizeAll };
+            hdr.MouseLeftButtonDown += (s, e) =>
+            {
+                if (e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { pickerWin.DragMove(); } catch { }
+                }
+            };
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border hdrDot = new Border
+            {
+                Width = 14,
+                Height = 14,
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(startCol),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            };
+            Grid.SetColumn(hdrDot, 0);
+            hdr.Children.Add(hdrDot);
+
+            TextBlock txtTitle = new TextBlock
+            {
+                Text = title,
+                FontSize = 13.5,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            BindRes(txtTitle, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Grid.SetColumn(txtTitle, 1);
+            hdr.Children.Add(txtTitle);
+
+            ControlTemplate pillTpl = new ControlTemplate(typeof(Button));
+            FrameworkElementFactory pbd = new FrameworkElementFactory(typeof(Border));
+            pbd.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            pbd.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+            pbd.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Button.BorderBrushProperty));
+            pbd.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Button.BorderThicknessProperty));
+            pbd.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Button.PaddingProperty));
+            FrameworkElementFactory pcp = new FrameworkElementFactory(typeof(ContentPresenter));
+            pcp.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            pcp.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
+            pbd.AppendChild(pcp);
+            pillTpl.VisualTree = pbd;
+
+            Button btnEyedropper = new Button
+            {
+                Template = pillTpl,
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(6, 0, 5, 0),
+                BorderThickness = new Thickness(1),
+                ToolTip = isEn ? "Pick any pixel color from your screen" : "Ekrandan herhangi bir noktadan renk al (Damlalık)"
+            };
+            BindRes(btnEyedropper, Button.BackgroundProperty, "SetBtnBg");
+            BindRes(btnEyedropper, Button.BorderBrushProperty, "SetBtnBorder");
+            TextBlock tbEye = new TextBlock
+            {
+                Text = isEn ? "🧪 Eyedropper" : "🧪 Damlalık",
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold
+            };
+            BindRes(tbEye, TextBlock.ForegroundProperty, "AppTextPrimary");
+            btnEyedropper.Content = tbEye;
+            Grid.SetColumn(btnEyedropper, 2);
+            hdr.Children.Add(btnEyedropper);
+
+            Button btnClose = new Button
+            {
+                Template = pillTpl,
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(8, 3, 8, 3),
+                BorderThickness = new Thickness(1),
+                ToolTip = isEn ? "Cancel (Esc)" : "İptal (Esc)"
+            };
+            BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
+            TextBlock tbClose = new TextBlock { Text = "✕", FontSize = 11 };
+            BindRes(tbClose, TextBlock.ForegroundProperty, "AppTextSecondary");
+            btnClose.Content = tbClose;
+            Grid.SetColumn(btnClose, 3);
+            hdr.Children.Add(btnClose);
+            root.Children.Add(hdr);
+
+            // 2D Saturation / Value Canvas
+            const double svW = 369.0;
+            const double svH = 160.0;
+            Border svFrame = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Width = svW,
+                Height = svH,
+                ClipToBounds = true,
+                Cursor = Cursors.Cross,
+                Margin = new Thickness(0, 0, 0, 10)
+            };
+            BindRes(svFrame, Border.BorderBrushProperty, "SetCardBorder");
+
+            Grid svLayers = new Grid();
+            Border hueBaseLayer = new Border { Background = new SolidColorBrush(HsvToRgb(curH, 1.0, 1.0)) };
+            Border satWhiteLayer = new Border
+            {
+                Background = new LinearGradientBrush(Colors.White, Color.FromArgb(0, 255, 255, 255), new Point(0, 0.5), new Point(1, 0.5))
+            };
+            Border valBlackLayer = new Border
+            {
+                Background = new LinearGradientBrush(Color.FromArgb(0, 0, 0, 0), Colors.Black, new Point(0.5, 0), new Point(0.5, 1))
+            };
+            Canvas svCursorCanvas = new Canvas { Width = svW, Height = svH, IsHitTestVisible = false };
+            Border svCursorRing = new Border
+            {
+                Width = 14,
+                Height = 14,
+                CornerRadius = new CornerRadius(7),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(2),
+                Background = Brushes.Transparent
+            };
+            svCursorRing.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 3, ShadowDepth = 0, Opacity = 0.9 };
+            svCursorCanvas.Children.Add(svCursorRing);
+
+            svLayers.Children.Add(hueBaseLayer);
+            svLayers.Children.Add(satWhiteLayer);
+            svLayers.Children.Add(valBlackLayer);
+            svLayers.Children.Add(svCursorCanvas);
+            svFrame.Child = svLayers;
+            root.Children.Add(svFrame);
+
+            // Hue Spectrum Slider
+            Border hueFrame = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Height = 18,
+                Width = svW,
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            BindRes(hueFrame, Border.BorderBrushProperty, "SetCardBorder");
+
+            LinearGradientBrush rainbowBrush = new LinearGradientBrush { StartPoint = new Point(0, 0.5), EndPoint = new Point(1, 0.5) };
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 0), 0.000));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 255, 0), 0.166));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(0, 255, 0), 0.333));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(0, 255, 255), 0.500));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(0, 0, 255), 0.666));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 255), 0.833));
+            rainbowBrush.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 0), 1.000));
+            rainbowBrush.Freeze();
+
+            Grid hueGrid = new Grid();
+            hueGrid.Children.Add(new Border { CornerRadius = new CornerRadius(8), Background = rainbowBrush });
+            Canvas hueThumbCanvas = new Canvas { Width = svW, Height = 16, IsHitTestVisible = false };
+            Border hueThumb = new Border
+            {
+                Width = 10,
+                Height = 18,
+                CornerRadius = new CornerRadius(4),
+                Background = Colors.White == Colors.White ? Brushes.White : Brushes.White,
+                BorderBrush = HexBrushStatic("#18181B"),
+                BorderThickness = new Thickness(1.5)
+            };
+            hueThumbCanvas.Children.Add(hueThumb);
+            hueGrid.Children.Add(hueThumbCanvas);
+            hueFrame.Child = hueGrid;
+            root.Children.Add(hueFrame);
+
+            // Live Swatch + Hex + R / G / B Inputs Row
+            Grid valRow = new Grid { Margin = new Thickness(0, 0, 0, 11) };
+            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.4, GridUnitType.Star) });
+            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.85, GridUnitType.Star) });
+            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.85, GridUnitType.Star) });
+            valRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.85, GridUnitType.Star) });
+
+            Border swatchPreview = new Border
+            {
+                Width = 42,
+                Height = 36,
+                CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(startCol),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(1.2),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Bottom
+            };
+            Grid.SetColumn(swatchPreview, 0);
+            valRow.Children.Add(swatchPreview);
+
+            Func<string, string, int, StackPanel> buildInputCol = (lblStr, initText, maxLen) =>
+            {
+                StackPanel sp = new StackPanel { Margin = new Thickness(3, 0, 0, 0) };
+                TextBlock lb = new TextBlock { Text = lblStr, FontSize = 9.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(2, 0, 0, 2) };
+                BindRes(lb, TextBlock.ForegroundProperty, "AppTextMuted");
+                TextBox tb = new TextBox
+                {
+                    Text = initText,
+                    MaxLength = maxLen,
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Padding = new Thickness(6, 4, 6, 4),
+                    BorderThickness = new Thickness(1),
+                    TextAlignment = TextAlignment.Center
+                };
+                BindRes(tb, TextBox.BackgroundProperty, "SetInputBg");
+                BindRes(tb, TextBox.ForegroundProperty, "AppTextPrimary");
+                BindRes(tb, TextBox.BorderBrushProperty, "SetCardBorder");
+                sp.Children.Add(lb);
+                sp.Children.Add(tb);
+                sp.Tag = tb;
+                return sp;
+            };
+
+            StackPanel colHex = buildInputCol("HEX", origHex, 7);
+            colHex.Margin = new Thickness(0);
+            TextBox txtHex = (TextBox)colHex.Tag;
+            Grid.SetColumn(colHex, 1);
+            valRow.Children.Add(colHex);
+
+            StackPanel colR = buildInputCol("R", startCol.R.ToString(), 3);
+            TextBox txtR = (TextBox)colR.Tag;
+            Grid.SetColumn(colR, 2);
+            valRow.Children.Add(colR);
+
+            StackPanel colG = buildInputCol("G", startCol.G.ToString(), 3);
+            TextBox txtG = (TextBox)colG.Tag;
+            Grid.SetColumn(colG, 3);
+            valRow.Children.Add(colG);
+
+            StackPanel colB = buildInputCol("B", startCol.B.ToString(), 3);
+            TextBox txtB = (TextBox)colB.Tag;
+            Grid.SetColumn(colB, 4);
+            valRow.Children.Add(colB);
+            root.Children.Add(valRow);
+
+            // Quick Harmony Swatches Row
+            string[] quickHexes = { "#E2925C", "#F43F5E", "#A78BFA", "#38BDF8", "#10B981", "#F59E0B", "#FFFFFF", "#18181B" };
+            UniformGrid quickStrip = new UniformGrid { Columns = 8, Margin = new Thickness(0, 0, 0, 12) };
+
+            Action<bool, bool> syncFromHsv = null;
+            Action<string> setPickerHex = null;
+
+            syncFromHsv = (notifyLive, updateTextBoxes) =>
+            {
+                isSyncing = true;
+                try
+                {
+                    Color c = HsvToRgb(curH, curS, curV);
+                    currentHex = string.Format("#{0:X2}{1:X2}{2:X2}", c.R, c.G, c.B);
+
+                    hueBaseLayer.Background = new SolidColorBrush(HsvToRgb(curH, 1.0, 1.0));
+                    double cx = Math.Max(0, Math.Min(svW, curS * svW));
+                    double cy = Math.Max(0, Math.Min(svH, (1.0 - curV) * svH));
+                    Canvas.SetLeft(svCursorRing, cx - 7);
+                    Canvas.SetTop(svCursorRing, cy - 7);
+
+                    double hx = Math.Max(0, Math.Min(svW - 10, (curH / 360.0) * (svW - 10)));
+                    Canvas.SetLeft(hueThumb, hx);
+                    Canvas.SetTop(hueThumb, -1);
+
+                    SolidColorBrush cBr = new SolidColorBrush(c);
+                    cBr.Freeze();
+                    swatchPreview.Background = cBr;
+                    hdrDot.Background = cBr;
+
+                    if (updateTextBoxes)
+                    {
+                        if (txtHex.Text != currentHex) txtHex.Text = currentHex;
+                        string rs = c.R.ToString();
+                        string gs = c.G.ToString();
+                        string bs = c.B.ToString();
+                        if (txtR.Text != rs) txtR.Text = rs;
+                        if (txtG.Text != gs) txtG.Text = gs;
+                        if (txtB.Text != bs) txtB.Text = bs;
+                    }
+                }
+                finally
+                {
+                    isSyncing = false;
+                }
+
+                if (notifyLive && onLivePreview != null)
+                {
+                    onLivePreview(currentHex);
+                }
+            };
+
+            setPickerHex = (hexInput) =>
+            {
+                Color c = ParseColorStatic(hexInput);
+                RgbToHsv(c.R, c.G, c.B, out curH, out curS, out curV);
+                syncFromHsv(true, true);
+            };
+
+            for (int qi = 0; qi < quickHexes.Length; qi++)
+            {
+                string qh = quickHexes[qi];
+                Border qsw = new Border
+                {
+                    Width = 22,
+                    Height = 22,
+                    CornerRadius = new CornerRadius(11),
+                    Background = HexBrushStatic(qh),
+                    BorderBrush = HexBrushStatic("#66FFFFFF"),
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    ToolTip = qh,
+                    HorizontalAlignment = HorizontalAlignment.Center
+                };
+                qsw.MouseLeftButtonDown += (s, e) => setPickerHex(qh);
+                quickStrip.Children.Add(qsw);
+            }
+            root.Children.Add(quickStrip);
+
+            // Canvas Mouse Interaction
+            Action<Point> handleSvPoint = (pt) =>
+            {
+                curS = Math.Max(0.0, Math.Min(1.0, pt.X / svW));
+                curV = Math.Max(0.0, Math.Min(1.0, 1.0 - (pt.Y / svH)));
+                syncFromHsv(true, true);
+            };
+            svFrame.MouseLeftButtonDown += (s, e) =>
+            {
+                svFrame.CaptureMouse();
+                handleSvPoint(e.GetPosition(svFrame));
+                e.Handled = true;
+            };
+            svFrame.MouseMove += (s, e) =>
+            {
+                if (svFrame.IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
+                {
+                    handleSvPoint(e.GetPosition(svFrame));
+                    e.Handled = true;
+                }
+            };
+            svFrame.MouseLeftButtonUp += (s, e) =>
+            {
+                if (svFrame.IsMouseCaptured) svFrame.ReleaseMouseCapture();
+                e.Handled = true;
+            };
+
+            // Hue Slider Mouse Interaction
+            Action<Point> handleHuePoint = (pt) =>
+            {
+                double frac = Math.Max(0.0, Math.Min(1.0, pt.X / svW));
+                curH = frac * 359.99;
+                syncFromHsv(true, true);
+            };
+            hueFrame.MouseLeftButtonDown += (s, e) =>
+            {
+                hueFrame.CaptureMouse();
+                handleHuePoint(e.GetPosition(hueFrame));
+                e.Handled = true;
+            };
+            hueFrame.MouseMove += (s, e) =>
+            {
+                if (hueFrame.IsMouseCaptured && e.LeftButton == MouseButtonState.Pressed)
+                {
+                    handleHuePoint(e.GetPosition(hueFrame));
+                    e.Handled = true;
+                }
+            };
+            hueFrame.MouseLeftButtonUp += (s, e) =>
+            {
+                if (hueFrame.IsMouseCaptured) hueFrame.ReleaseMouseCapture();
+                e.Handled = true;
+            };
+
+            // Text Input Listeners
+            txtHex.TextChanged += (s, e) =>
+            {
+                if (isSyncing) return;
+                string raw = (txtHex.Text ?? "").Trim();
+                if (!raw.StartsWith("#")) raw = "#" + raw;
+                if (raw.Length == 7)
+                {
+                    try
+                    {
+                        Color parsed = (Color)ColorConverter.ConvertFromString(raw);
+                        RgbToHsv(parsed.R, parsed.G, parsed.B, out curH, out curS, out curV);
+                        syncFromHsv(true, false);
+                        isSyncing = true;
+                        txtR.Text = parsed.R.ToString();
+                        txtG.Text = parsed.G.ToString();
+                        txtB.Text = parsed.B.ToString();
+                        isSyncing = false;
+                    }
+                    catch { }
+                }
+            };
+
+            TextChangedEventHandler rgbChanged = (s, e) =>
+            {
+                if (isSyncing) return;
+                int rv, gv, bv;
+                if (int.TryParse(txtR.Text.Trim(), out rv) && int.TryParse(txtG.Text.Trim(), out gv) && int.TryParse(txtB.Text.Trim(), out bv))
+                {
+                    byte rb = (byte)Math.Max(0, Math.Min(255, rv));
+                    byte gb = (byte)Math.Max(0, Math.Min(255, gv));
+                    byte bb = (byte)Math.Max(0, Math.Min(255, bv));
+                    RgbToHsv(rb, gb, bb, out curH, out curS, out curV);
+                    syncFromHsv(true, false);
+                    isSyncing = true;
+                    txtHex.Text = currentHex;
+                    isSyncing = false;
+                }
+            };
+            txtR.TextChanged += rgbChanged;
+            txtG.TextChanged += rgbChanged;
+            txtB.TextChanged += rgbChanged;
+
+            // Eyedropper Action
+            btnEyedropper.Click += (s, e) =>
+            {
+                try
+                {
+                    pickerWin.Hide();
+                    Thread.Sleep(75);
+                    using (ScreenEyedropperForm eye = new ScreenEyedropperForm(isEn))
+                    {
+                        if (eye.ShowDialog() == System.Windows.Forms.DialogResult.OK && !string.IsNullOrEmpty(eye.PickedHex))
+                        {
+                            setPickerHex(eye.PickedHex);
+                            if (onToast != null) onToast((isEn ? "🧪 Picked: " : "🧪 Seçildi: ") + currentHex);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try
+                    {
+                        pickerWin.Show();
+                        pickerWin.Activate();
+                    }
+                    catch { }
+                }
+            };
+
+            // Footer Buttons
+            Grid footer = new Grid();
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.3, GridUnitType.Star) });
+
+            Button btnCancel = new Button
+            {
+                Template = pillTpl,
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(10, 7, 10, 7),
+                BorderThickness = new Thickness(1)
+            };
+            BindRes(btnCancel, Button.BackgroundProperty, "SetBtnBg");
+            BindRes(btnCancel, Button.BorderBrushProperty, "SetBtnBorder");
+            TextBlock tbCancel = new TextBlock { Text = isEn ? "Cancel" : "İptal", FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            BindRes(tbCancel, TextBlock.ForegroundProperty, "AppTextSecondary");
+            btnCancel.Content = tbCancel;
+            Grid.SetColumn(btnCancel, 0);
+            footer.Children.Add(btnCancel);
+
+            Button btnOk = new Button
+            {
+                Template = pillTpl,
+                Cursor = Cursors.Hand,
+                Padding = new Thickness(10, 7, 10, 7),
+                BorderThickness = new Thickness(1.2)
+            };
+            BindRes(btnOk, Button.BackgroundProperty, "SetActiveBtnBg");
+            BindRes(btnOk, Button.BorderBrushProperty, "SetAccentBorder");
+            TextBlock tbOk = new TextBlock { Text = isEn ? "✓ Apply Color" : "✓ Rengi Uygula", FontSize = 11.5, FontWeight = FontWeights.Bold };
+            BindRes(tbOk, TextBlock.ForegroundProperty, "AppTextPrimary");
+            btnOk.Content = tbOk;
+            Grid.SetColumn(btnOk, 2);
+            footer.Children.Add(btnOk);
+            root.Children.Add(footer);
+
+            Action cancelAndClose = () =>
+            {
+                if (!committed && onCancelRevert != null)
+                {
+                    try { onCancelRevert(); } catch { }
+                }
+                committed = true;
+                try { pickerWin.Close(); } catch { }
+            };
+
+            Action applyAndClose = () =>
+            {
+                committed = true;
+                if (onApply != null)
+                {
+                    try { onApply(currentHex); } catch { }
+                }
+                try { pickerWin.Close(); } catch { }
+            };
+
+            btnClose.Click += (s, e) => cancelAndClose();
+            btnCancel.Click += (s, e) => cancelAndClose();
+            btnOk.Click += (s, e) => applyAndClose();
+            pickerWin.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape)
+                {
+                    cancelAndClose();
+                    e.Handled = true;
+                }
+                else if (e.Key == Key.Enter)
+                {
+                    applyAndClose();
+                    e.Handled = true;
+                }
+            };
+            pickerWin.Closed += (s, e) =>
+            {
+                if (!committed && onCancelRevert != null)
+                {
+                    try { onCancelRevert(); } catch { }
+                }
+                if (ActiveColorPickerWindow == pickerWin) ActiveColorPickerWindow = null;
+            };
+
+            syncFromHsv(false, true);
+            card.Child = root;
+            pickerWin.Content = card;
+            pickerWin.Show();
+            pickerWin.Activate();
         }
 
         [STAThread]
@@ -4482,21 +5383,35 @@ namespace OpenWidget
             };
             btnCustomWizardColor.Click += (s, e) =>
             {
-                Color cur = (Color)ColorConverter.ConvertFromString(selectedAccent);
-                using (var dlg = new System.Windows.Forms.ColorDialog())
-                {
-                    dlg.FullOpen = true;
-                    dlg.AnyColor = true;
-                    dlg.Color = System.Drawing.Color.FromArgb(cur.R, cur.G, cur.B);
-                    if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                bool wizEn = string.Equals(selectedLanguage, "EN", StringComparison.OrdinalIgnoreCase);
+                string prevWizAccent = selectedAccent;
+                Program.ShowCustomColorPicker(
+                    this,
+                    wizEn,
+                    wizEn ? "Pick Accent Color" : "Başlangıç Tema Rengi Seç",
+                    selectedAccent,
+                    (hex) =>
                     {
-                        selectedAccent = string.Format("#{0:X2}{1:X2}{2:X2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
+                        selectedAccent = hex;
                         foreach (Border b in swatchBorders) b.BorderThickness = new Thickness(0.5);
                         card.BorderBrush = HexBrush(selectedAccent);
                         if (btnFinish != null) btnFinish.Background = HexBrush(selectedAccent);
                         Program.ApplyThinScrollBarStyle(wizScroll, selectedAccent);
-                    }
-                }
+                    },
+                    (liveHex) =>
+                    {
+                        card.BorderBrush = HexBrush(liveHex);
+                        if (btnFinish != null) btnFinish.Background = HexBrush(liveHex);
+                        Program.ApplyThinScrollBarStyle(wizScroll, liveHex);
+                    },
+                    () =>
+                    {
+                        selectedAccent = prevWizAccent;
+                        card.BorderBrush = HexBrush(selectedAccent);
+                        if (btnFinish != null) btnFinish.Background = HexBrush(selectedAccent);
+                        Program.ApplyThinScrollBarStyle(wizScroll, selectedAccent);
+                    },
+                    null);
             };
             Grid.SetColumn(btnCustomWizardColor, 1);
             themeSelectRow.Children.Add(btnCustomWizardColor);
@@ -5345,6 +6260,8 @@ namespace OpenWidget
         private string settingsFilePath;
         private string appLanguage = "TR";
         private string accentColorHex = "#E2925C";
+        private string surfaceTintHex = ""; // "" = follow accentColorHex
+        private string textColorHex = "";   // "" = default pure white (#FAF9F7)
         private int bgOpacityPercent = 88;
         private string locationMode = "Auto";
         private string locationName = "İstanbul";
@@ -5581,6 +6498,7 @@ namespace OpenWidget
         private string calendarSecretIcalUrl = "";
         private Window calendarWindow;
         private Border calOuterBorder;
+        private Border calVerticalDivider;
         private WindowChrome calWindowChrome;
         private Border calResizeGrip;
         private Button btnCalLockDrag;
@@ -5630,6 +6548,9 @@ namespace OpenWidget
         private static readonly object atomicFileIoLock = new object();
         private Window timerWindow;
         private Border timerOuterBorder;
+        private Border timerDialCard;
+        private Border timerHeatmapBorder;
+        private readonly List<Border> timerStatCards = new List<Border>();
         private WindowChrome timerWindowChrome;
         private Border timerResizeGrip;
         private Button btnTimerLockDrag;
@@ -5715,6 +6636,8 @@ namespace OpenWidget
         private Window todoWindow;
         private WindowChrome todoWindowChrome;
         private Border todoOuterBorder;
+        private Border todoBadgeBg;
+        private Border todoEmptyCard;
         private Border todoResizeGrip;
         private TextBlock txtTodoCountBadge;
         private Button btnTodoLockDrag;
@@ -5858,6 +6781,7 @@ namespace OpenWidget
             showPostUpdateToast = justUpdated;
             settingsFilePath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "settings.cfg");
             LoadSettings();
+            UpdateAppThemeResources();
             DetectUserHardwareNames();
 
             for (int i = 0; i < 20; i++)
@@ -6265,6 +7189,14 @@ namespace OpenWidget
                             {
                                 todoColorSomedayHex = v;
                             }
+                            else if (k == "SurfaceTintColor")
+                            {
+                                surfaceTintHex = (v.StartsWith("#") && (v.Length == 7 || v.Length == 9)) ? v : "";
+                            }
+                            else if (k == "TextColor")
+                            {
+                                textColorHex = (v.StartsWith("#") && (v.Length == 7 || v.Length == 9)) ? v : "";
+                            }
                         }
                     }
                 }
@@ -6338,6 +7270,8 @@ namespace OpenWidget
                 sb.AppendLine("TodoColorUrgent=" + todoColorUrgentHex);
                 sb.AppendLine("TodoColorNormal=" + todoColorNormalHex);
                 sb.AppendLine("TodoColorSomeday=" + todoColorSomedayHex);
+                sb.AppendLine("SurfaceTintColor=" + (surfaceTintHex ?? ""));
+                sb.AppendLine("TextColor=" + (textColorHex ?? ""));
                 WriteAllTextAtomic(settingsFilePath, sb.ToString(), new UTF8Encoding(false));
             }
             catch { }
@@ -7144,6 +8078,61 @@ namespace OpenWidget
             }
         }
 
+        private Color GetSurfaceTintColor()
+        {
+            return !string.IsNullOrWhiteSpace(surfaceTintHex) ? ParseColor(surfaceTintHex) : ParseColor(accentColorHex);
+        }
+
+        private Color GetTextColor()
+        {
+            return !string.IsNullOrWhiteSpace(textColorHex) ? ParseColor(textColorHex) : Color.FromRgb(250, 249, 247);
+        }
+
+        private SolidColorBrush MakeFrozenBrush(Color c)
+        {
+            SolidColorBrush b = new SolidColorBrush(c);
+            if (b.CanFreeze) b.Freeze();
+            return b;
+        }
+
+        private void UpdateAppThemeResources()
+        {
+            if (Application.Current == null) return;
+            try
+            {
+                Color accent = ParseColor(accentColorHex);
+                Color surface = GetSurfaceTintColor();
+                Color textPrimaryCol = GetTextColor();
+                byte subBtnAlpha = (byte)Math.Round((Math.Min(100, Math.Max(45, bgOpacityPercent * 0.78)) / 100.0) * 255.0);
+
+                ResourceDictionary res = Application.Current.Resources;
+                res["AppTextPrimary"] = MakeFrozenBrush(textPrimaryCol);
+                res["AppTextSecondary"] = MakeFrozenBrush(BlendColors(textPrimaryCol, Color.FromRgb(140, 145, 155), 0.24, 255));
+                res["AppTextMuted"] = MakeFrozenBrush(BlendColors(textPrimaryCol, Color.FromRgb(110, 115, 125), 0.45, 255));
+                res["AppTextDim"] = MakeFrozenBrush(BlendColors(textPrimaryCol, Color.FromRgb(82, 86, 96), 0.62, 255));
+                res["AppAccentFg"] = MakeFrozenBrush(Color.FromArgb(255, accent.R, accent.G, accent.B));
+                res["SetMutedFg"] = res["AppTextMuted"];
+
+                res["AppSubBtnBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(28, 28, 32), surface, 0.14, subBtnAlpha));
+                res["AppSubBtnBorder"] = MakeFrozenBrush(BlendColors(Color.FromRgb(56, 56, 64), surface, 0.28, 190));
+                res["AppTrackBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(32, 32, 36), surface, 0.14, 170));
+                res["AppDividerBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(52, 52, 60), surface, 0.24, 150));
+
+                res["SetWindowBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(20, 20, 23), surface, 0.12, 247));
+                res["SetAccentBorder"] = MakeFrozenBrush(Color.FromArgb(255, accent.R, accent.G, accent.B));
+                res["SetCardBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(28, 28, 32), surface, 0.12, 165));
+                res["SetCardBorder"] = MakeFrozenBrush(BlendColors(Color.FromRgb(54, 54, 62), surface, 0.24, 195));
+                res["SetActiveCardBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(32, 32, 36), accent, 0.18, 210));
+                res["SetActiveBtnBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(34, 34, 38), accent, 0.30, 240));
+                res["SetBtnBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(34, 34, 38), surface, 0.14, 210));
+                res["SetBtnBorder"] = MakeFrozenBrush(BlendColors(Color.FromRgb(64, 64, 72), surface, 0.26, 210));
+                res["SetInputBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(16, 16, 19), surface, 0.08, 235));
+                res["SetShellBg"] = MakeFrozenBrush(BlendColors(Color.FromRgb(15, 15, 18), surface, 0.08, 230));
+                res["SetShellBorder"] = MakeFrozenBrush(BlendColors(Color.FromRgb(48, 48, 56), surface, 0.22, 200));
+            }
+            catch { }
+        }
+
         public void ApplyTheme(string newAccentHex, int newOpacityPct)
         {
             try
@@ -7151,20 +8140,22 @@ namespace OpenWidget
                 Color accent = ParseColor(newAccentHex);
                 accentColorHex = newAccentHex;
                 bgOpacityPercent = Math.Max(30, Math.Min(100, newOpacityPct));
+                Color surface = GetSurfaceTintColor();
+                UpdateAppThemeResources();
 
                 byte mainAlpha = (byte)Math.Round((bgOpacityPercent / 100.0) * 255.0);
                 byte cardAlpha = (byte)Math.Round((Math.Min(100, bgOpacityPercent * 0.65) / 100.0) * 255.0);
                 byte subAlpha = (byte)Math.Round((Math.Min(100, bgOpacityPercent * 0.55) / 100.0) * 255.0);
 
-                Color darkTop = BlendColors(Color.FromRgb(22, 19, 17), accent, 0.08, mainAlpha);
-                Color darkBottom = BlendColors(Color.FromRgb(28, 24, 21), accent, 0.12, mainAlpha);
-                Color outerBorderCol = BlendColors(Color.FromRgb(56, 48, 42), accent, 0.35, 220);
+                Color darkTop = BlendColors(Color.FromRgb(18, 18, 21), surface, 0.09, mainAlpha);
+                Color darkBottom = BlendColors(Color.FromRgb(23, 23, 27), surface, 0.13, mainAlpha);
+                Color outerBorderCol = BlendColors(Color.FromRgb(46, 46, 52), surface, 0.35, 220);
 
-                Color cardBgCol = BlendColors(Color.FromRgb(34, 29, 26), accent, 0.10, cardAlpha);
-                Color cardBorderCol = BlendColors(Color.FromRgb(64, 54, 48), accent, 0.28, 190);
+                Color cardBgCol = BlendColors(Color.FromRgb(28, 28, 32), surface, 0.11, cardAlpha);
+                Color cardBorderCol = BlendColors(Color.FromRgb(54, 54, 62), surface, 0.28, 190);
 
-                Color subBgCol = BlendColors(Color.FromRgb(42, 35, 31), accent, 0.12, subAlpha);
-                Color subBorderCol = BlendColors(Color.FromRgb(74, 62, 55), accent, 0.30, 180);
+                Color subBgCol = BlendColors(Color.FromRgb(34, 34, 39), surface, 0.13, subAlpha);
+                Color subBorderCol = BlendColors(Color.FromRgb(62, 62, 70), surface, 0.30, 180);
 
                 SolidColorBrush accentBrush = new SolidColorBrush(accent); accentBrush.Freeze();
                 SolidColorBrush cardBgBrush = new SolidColorBrush(cardBgCol); cardBgBrush.Freeze();
@@ -7195,8 +8186,8 @@ namespace OpenWidget
 
                 if (weatherIconBox != null)
                 {
-                    weatherIconBox.Background = new SolidColorBrush(BlendColors(Color.FromRgb(38, 32, 28), accent, 0.22, 210));
-                    weatherIconBox.BorderBrush = new SolidColorBrush(BlendColors(Color.FromRgb(60, 50, 44), accent, 0.45, 220));
+                    weatherIconBox.Background = new SolidColorBrush(BlendColors(Color.FromRgb(30, 30, 35), surface, 0.20, 210));
+                    weatherIconBox.BorderBrush = new SolidColorBrush(BlendColors(Color.FromRgb(54, 54, 62), surface, 0.42, 220));
                 }
 
                 foreach (TextBlock tb in accentTextBlocks)
@@ -7243,7 +8234,7 @@ namespace OpenWidget
 
                 if (toastBorder != null)
                 {
-                    toastBorder.Background = new SolidColorBrush(BlendColors(Color.FromRgb(30, 26, 24), accent, 0.75, 240));
+                    toastBorder.Background = new SolidColorBrush(BlendColors(Color.FromRgb(24, 24, 28), accent, 0.72, 240));
                 }
 
                 SaveSettings();
@@ -7288,15 +8279,14 @@ namespace OpenWidget
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            txtClockAndUptime = new TextBlock
+            txtClockAndUptime = Program.BindRes(new TextBlock
             {
                 Text = "05:50 · 6 Kas Cum  Açık: 2s 15dk",
-                Foreground = HexBrush("#F5EFEA"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(txtClockAndUptime, 0);
             headerGrid.Children.Add(txtClockAndUptime);
 
@@ -7310,26 +8300,36 @@ namespace OpenWidget
             Grid.SetColumn(btnUpdateHeader, 1);
             headerGrid.Children.Add(btnUpdateHeader);
 
-            btnMicHeader = CreateStyledIconButton("#26201D", "Transparent", L("Mikrofonu Sustur / Aç (Ctrl+Shift+M)", "Mute / Unmute Microphone (Ctrl+Shift+M)"));
+            btnMicHeader = CreateStyledIconButton("Transparent", "Transparent", L("Mikrofonu Sustur / Aç (Ctrl+Shift+M)", "Mute / Unmute Microphone (Ctrl+Shift+M)"));
+            Program.BindRes(btnMicHeader, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnMicHeader, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnMicHeader.Margin = new Thickness(2, 0, 4, 0);
             btnMicHeader.Padding = new Thickness(7, 3, 7, 3);
-            txtMicHeaderIcon = new TextBlock { Text = "🎙", FontSize = 11.5, Foreground = HexBrush("#FAF6F2"), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            txtMicHeaderIcon = Program.BindRes(new TextBlock { Text = "🎙", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnMicHeader.Content = txtMicHeaderIcon;
             btnMicHeader.Click += (s, e) => ToggleMicrophoneMute();
             Grid.SetColumn(btnMicHeader, 2);
             headerGrid.Children.Add(btnMicHeader);
 
-            btnLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Sabit Mod (Taşınabilir ve Boyutlandırılabilir Modu Açmak İçin Tıklayın)", "Locked Mode (Click to Enable Draggable & Resizable Mode)"));
+            btnLockDrag = CreateStyledIconButton("Transparent", "Transparent", L("Sabit Mod (Taşınabilir ve Boyutlandırılabilir Modu Açmak İçin Tıklayın)", "Locked Mode (Click to Enable Draggable & Resizable Mode)"));
             btnLockDrag.Padding = new Thickness(7, 3, 7, 3);
             btnLockDrag.Margin = new Thickness(0, 0, 4, 0);
-            btnLockDrag.Content = new TextBlock { Text = "📌", FontSize = 11.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock txtLockIcon = new TextBlock { Text = "📌", FontSize = 11.5, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            Program.BindRes(txtLockIcon, TextBlock.ForegroundProperty, "AppTextSecondary");
+            btnLockDrag.Content = txtLockIcon;
+            Program.BindRes(btnLockDrag, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnLockDrag, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnLockDrag.Click += (s, e) => ToggleDraggableMode();
             Grid.SetColumn(btnLockDrag, 3);
             headerGrid.Children.Add(btnLockDrag);
 
-            btnSettingsHeader = CreateStyledIconButton("#26201D", "Transparent", L("Widget Ayarları (Dil, Konum, Tema Rengi & Opaklık)", "Widget Settings (Language, Location, Theme & Opacity)"));
+            btnSettingsHeader = CreateStyledIconButton("Transparent", "Transparent", L("Widget Ayarları (Dil, Konum, Tema Rengi & Opaklık)", "Widget Settings (Language, Location, Theme & Opacity)"));
             btnSettingsHeader.Padding = new Thickness(7, 3, 7, 3);
-            btnSettingsHeader.Content = new TextBlock { Text = "⚙", FontSize = 11.5, Foreground = HexBrush("#C7B9AE") };
+            TextBlock txtSetHdrIcon = new TextBlock { Text = "⚙", FontSize = 11.5 };
+            Program.BindRes(txtSetHdrIcon, TextBlock.ForegroundProperty, "AppTextSecondary");
+            btnSettingsHeader.Content = txtSetHdrIcon;
+            Program.BindRes(btnSettingsHeader, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnSettingsHeader, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnSettingsHeader.Click += (s, e) => OpenSettingsWindow();
             Grid.SetColumn(btnSettingsHeader, 4);
             headerGrid.Children.Add(btnSettingsHeader);
@@ -7346,8 +8346,8 @@ namespace OpenWidget
             weatherTitleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel weatherTitleLeft = new StackPanel { Orientation = Orientation.Horizontal };
-            weatherTitleLeft.Children.Add(new TextBlock { Text = "☀ ", Foreground = HexBrush("#C7B9AE"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
-            txtWeatherSectionTitle = new TextBlock { Text = L("Hava Durumu", "Weather"), Foreground = HexBrush("#E6DDD6"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            weatherTitleLeft.Children.Add(Program.BindRes(new TextBlock { Text = "☀ ", FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            txtWeatherSectionTitle = Program.BindRes(new TextBlock { Text = L("Hava Durumu", "Weather"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             weatherTitleLeft.Children.Add(txtWeatherSectionTitle);
             Grid.SetColumn(weatherTitleLeft, 0);
             weatherTitleGrid.Children.Add(weatherTitleLeft);
@@ -7375,21 +8375,20 @@ namespace OpenWidget
             mainWeatherRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             mainWeatherRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            txtWeatherTemp = new TextBlock
+            txtWeatherTemp = Program.BindRes(new TextBlock
             {
                 Text = "14°",
-                Foreground = Brushes.White,
                 FontSize = 30,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 12, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(txtWeatherTemp, 0);
             mainWeatherRow.Children.Add(txtWeatherTemp);
 
             StackPanel descStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            txtWeatherDesc = new TextBlock { Text = L("Parçalı Bulutlu", "Partly Cloudy"), Foreground = HexBrush("#FAF6F2"), FontSize = 13.5, FontWeight = FontWeights.SemiBold };
-            txtWeatherFeels = new TextBlock { Text = L("Hissedilen 13°C", "Feels like 13°C"), Foreground = HexBrush("#B8A99E"), FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0) };
+            txtWeatherDesc = Program.BindRes(new TextBlock { Text = L("Parçalı Bulutlu", "Partly Cloudy"), FontSize = 13.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtWeatherFeels = Program.BindRes(new TextBlock { Text = L("Hissedilen 13°C", "Feels like 13°C"), FontSize = 11.5, Margin = new Thickness(0, 2, 0, 0) }, TextBlock.ForegroundProperty, "AppTextMuted");
             descStack.Children.Add(txtWeatherDesc);
             descStack.Children.Add(txtWeatherFeels);
             Grid.SetColumn(descStack, 1);
@@ -7421,17 +8420,17 @@ namespace OpenWidget
             metricsGrid.Children.Add(CreateWeatherMetricBox(L("🌧 Yağış", "🌧 Rain"), "0 mm", out txtRainLabel, out txtWeatherRain, new Thickness(4, 0, 0, 0)));
             weatherStack.Children.Add(metricsGrid);
 
-            weatherStack.Children.Add(new Border { Height = 1, Background = HexBrush("#3D322C"), Margin = new Thickness(0, 0, 0, 8) });
+            weatherStack.Children.Add(Program.BindRes(new Border { Height = 1, Margin = new Thickness(0, 0, 0, 8) }, Border.BackgroundProperty, "AppDividerBg"));
 
             UniformGrid forecastGrid = new UniformGrid { Columns = 3 };
             string[] defaultDays = { L("Bugün", "Today"), L("Yarın", "Tomorrow"), L("Pazar", "Sun") };
             for (int i = 0; i < 3; i++)
             {
                 StackPanel dayBox = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-                txtDayNames[i] = new TextBlock { Text = defaultDays[i], Foreground = HexBrush("#B8A99E"), FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center };
+                txtDayNames[i] = Program.BindRes(new TextBlock { Text = defaultDays[i], FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted");
                 txtDayIcons[i] = new TextBlock { Text = "⛅", FontSize = 13, Margin = new Thickness(0, 3, 0, 3), HorizontalAlignment = HorizontalAlignment.Center };
                 accentTextBlocks.Add(txtDayIcons[i]);
-                txtDayTemps[i] = new TextBlock { Text = "8° / 16°", Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+                txtDayTemps[i] = Program.BindRes(new TextBlock { Text = "8° / 16°", FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
                 dayBox.Children.Add(txtDayNames[i]);
                 dayBox.Children.Add(txtDayIcons[i]);
                 dayBox.Children.Add(txtDayTemps[i]);
@@ -7451,13 +8450,13 @@ namespace OpenWidget
             monHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel monHeaderLeft = new StackPanel { Orientation = Orientation.Horizontal };
-            monHeaderLeft.Children.Add(new TextBlock { Text = "🖥 ", Foreground = HexBrush("#B8A99E"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center });
-            txtMonitorSectionTitle = new TextBlock { Text = L("Monitör Parlaklığı", "Monitor Brightness"), Foreground = HexBrush("#E6DDD6"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            monHeaderLeft.Children.Add(Program.BindRes(new TextBlock { Text = "🖥 ", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            txtMonitorSectionTitle = Program.BindRes(new TextBlock { Text = L("Monitör Parlaklığı", "Monitor Brightness"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             monHeaderLeft.Children.Add(txtMonitorSectionTitle);
             Grid.SetColumn(monHeaderLeft, 0);
             monHeaderGrid.Children.Add(monHeaderLeft);
 
-            btnMonitorLink = CreateStyledIconButton("#26201D", "#443831", L("Monitörlerin parlaklığını birlikte (senkron) değiştir", "Sync brightness across all monitors"));
+            btnMonitorLink = CreateStyledIconButton("Transparent", "Transparent", L("Monitörlerin parlaklığını birlikte (senkron) değiştir", "Sync brightness across all monitors"));
             btnMonitorLink.Padding = new Thickness(6, 2, 6, 2);
             btnMonitorLink.Margin = new Thickness(0, 0, 4, 0);
             btnMonitorLink.Click += (s, e) =>
@@ -7477,7 +8476,7 @@ namespace OpenWidget
             btnRefreshMonitors = CreateStyledIconButton("Transparent", "Transparent", L("Monitör parlaklıklarını yeniden oku", "Re-read monitor brightness levels"));
             btnRefreshMonitors.Padding = new Thickness(5, 1, 5, 1);
             btnRefreshMonitors.Margin = new Thickness(0, 0, 4, 0);
-            btnRefreshMonitors.Content = new TextBlock { Text = "↻", Foreground = HexBrush("#B8A99E"), FontSize = 12, FontWeight = FontWeights.Bold };
+            btnRefreshMonitors.Content = Program.BindRes(new TextBlock { Text = "↻", FontSize = 12, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextMuted");
             btnRefreshMonitors.Click += (s, e) =>
             {
                 e.Handled = true;
@@ -7487,7 +8486,7 @@ namespace OpenWidget
             Grid.SetColumn(btnRefreshMonitors, 2);
             monHeaderGrid.Children.Add(btnRefreshMonitors);
 
-            TextBlock monChevron = new TextBlock { Text = "⌄", Foreground = HexBrush("#B8A99E"), FontSize = 13, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock monChevron = Program.BindRes(new TextBlock { Text = "⌄", FontSize = 13, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(monChevron, 3);
             monHeaderGrid.Children.Add(monChevron);
 
@@ -7518,10 +8517,12 @@ namespace OpenWidget
             {
                 int targetVal = monPresetVals[i];
                 string iconPrefix = monPresetIcons[i];
-                Button b = CreateStyledIconButton("#26201D", "#443831", L("Tüm monitörleri %", "Set all monitors to ") + targetVal + (IsEn ? "%" : " yap"));
+                Button b = CreateStyledIconButton("Transparent", "Transparent", L("Tüm monitörleri %", "Set all monitors to ") + targetVal + (IsEn ? "%" : " yap"));
+                Program.BindRes(b, Button.BackgroundProperty, "AppSubBtnBg");
+                Program.BindRes(b, Button.BorderBrushProperty, "AppSubBtnBorder");
                 b.Margin = new Thickness(i == 0 ? 0 : 2, 0, i == 3 ? 0 : 2, 0);
                 b.Padding = new Thickness(2, 3, 2, 3);
-                b.Content = new TextBlock { Text = iconPrefix + (IsEn ? (targetVal + "%") : ("%" + targetVal)), Foreground = HexBrush("#E6DDD6"), FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center };
+                b.Content = Program.BindRes(new TextBlock { Text = iconPrefix + (IsEn ? (targetVal + "%") : ("%" + targetVal)), FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
                 b.Click += (s, e) => SetMonitorBrightnessFromUi(0, targetVal, true);
                 monPresetGrid.Children.Add(b);
             }
@@ -7543,8 +8544,8 @@ namespace OpenWidget
             wirelessHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel wirelessTitleLeft = new StackPanel { Orientation = Orientation.Horizontal };
-            wirelessTitleLeft.Children.Add(new TextBlock { Text = "🔋 ", Foreground = HexBrush("#B8A99E"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center });
-            txtWirelessSectionTitle = new TextBlock { Text = L("Kablosuz Cihazlar", "Wireless Devices"), Foreground = HexBrush("#E6DDD6"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            wirelessTitleLeft.Children.Add(Program.BindRes(new TextBlock { Text = "🔋 ", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            txtWirelessSectionTitle = Program.BindRes(new TextBlock { Text = L("Kablosuz Cihazlar", "Wireless Devices"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             wirelessTitleLeft.Children.Add(txtWirelessSectionTitle);
             Grid.SetColumn(wirelessTitleLeft, 0);
             wirelessHeaderGrid.Children.Add(wirelessTitleLeft);
@@ -7552,7 +8553,7 @@ namespace OpenWidget
             btnRefreshWireless = CreateStyledIconButton("Transparent", "Transparent", L("Kablosuz cihaz şarjlarını şimdi yenile", "Refresh wireless device battery levels now"));
             btnRefreshWireless.Padding = new Thickness(5, 1, 5, 1);
             btnRefreshWireless.Margin = new Thickness(0, 0, 4, 0);
-            btnRefreshWireless.Content = new TextBlock { Text = "↻", Foreground = HexBrush("#B8A99E"), FontSize = 12, FontWeight = FontWeights.Bold };
+            btnRefreshWireless.Content = Program.BindRes(new TextBlock { Text = "↻", FontSize = 12, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextMuted");
             btnRefreshWireless.Click += (s, e) =>
             {
                 e.Handled = true;
@@ -7562,7 +8563,7 @@ namespace OpenWidget
             Grid.SetColumn(btnRefreshWireless, 1);
             wirelessHeaderGrid.Children.Add(btnRefreshWireless);
 
-            TextBlock wirelessChevron = new TextBlock { Text = "⌄", Foreground = HexBrush("#B8A99E"), FontSize = 13, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+            TextBlock wirelessChevron = Program.BindRes(new TextBlock { Text = "⌄", FontSize = 13, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(wirelessChevron, 2);
             wirelessHeaderGrid.Children.Add(wirelessChevron);
 
@@ -7589,9 +8590,9 @@ namespace OpenWidget
             Grid teleHeader = new Grid { Margin = new Thickness(0, 12, 0, 4), Cursor = Cursors.Hand, Tag = "Interactive" };
             teleHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             teleHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            txtTelemetrySectionTitle = new TextBlock { Text = L("Telemetri", "Telemetry"), Foreground = HexBrush("#E6DDD6"), FontSize = 12.5, FontWeight = FontWeights.Medium };
+            txtTelemetrySectionTitle = Program.BindRes(new TextBlock { Text = L("Telemetri", "Telemetry"), FontSize = 12.5, FontWeight = FontWeights.Medium }, TextBlock.ForegroundProperty, "AppTextPrimary");
             teleHeader.Children.Add(txtTelemetrySectionTitle);
-            TextBlock teleChevron = new TextBlock { Text = "⌄", Foreground = HexBrush("#B8A99E"), FontSize = 13, FontWeight = FontWeights.Bold };
+            TextBlock teleChevron = Program.BindRes(new TextBlock { Text = "⌄", FontSize = 13, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(teleChevron, 1);
             teleHeader.Children.Add(teleChevron);
 
@@ -7632,28 +8633,25 @@ namespace OpenWidget
 
             StackPanel netLeft = new StackPanel { Orientation = Orientation.Horizontal };
             netLeft.Children.Add(CreateMiniIconBadge("⇄"));
-            txtNetRowLabel = new TextBlock { Text = L("Ağ Trafiği", "Network"), Foreground = HexBrush("#F5EFEA"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            txtNetRowLabel = Program.BindRes(new TextBlock { Text = L("Ağ Trafiği", "Network"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             netLeft.Children.Add(txtNetRowLabel);
             Grid.SetColumn(netLeft, 0);
             rowTeleNet.Children.Add(netLeft);
 
-            txtNetSpeed = new TextBlock
+            txtNetSpeed = Program.BindRes(new TextBlock
             {
                 Text = "↓ 0 Kbps ↑ 0 Kbps",
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(4, 0, 6, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(txtNetSpeed, 1);
             rowTeleNet.Children.Add(txtNetSpeed);
 
             Border netBadgeBorder = new Border
             {
                 CornerRadius = new CornerRadius(4),
-                Background = HexBrush("#2A211C"),
-                BorderBrush = HexBrush("#4F3B30"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(5, 1, 5, 1),
                 Margin = new Thickness(0, 0, 6, 0),
@@ -7708,8 +8706,8 @@ namespace OpenWidget
             clipHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel clipTitleLeft = new StackPanel { Orientation = Orientation.Horizontal };
-            clipTitleLeft.Children.Add(new TextBlock { Text = "📋 ", Foreground = HexBrush("#B8A99E"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
-            txtClipboardSectionTitle = new TextBlock { Text = L("Pano Geçmişi", "Clipboard History"), Foreground = HexBrush("#E6DDD6"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            clipTitleLeft.Children.Add(Program.BindRes(new TextBlock { Text = "📋 ", FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            txtClipboardSectionTitle = Program.BindRes(new TextBlock { Text = L("Pano Geçmişi", "Clipboard History"), FontSize = 12.5, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             clipTitleLeft.Children.Add(txtClipboardSectionTitle);
             Grid.SetColumn(clipTitleLeft, 0);
             clipHeader.Children.Add(clipTitleLeft);
@@ -7717,7 +8715,7 @@ namespace OpenWidget
             btnClearClip = CreateStyledIconButton("Transparent", "Transparent", L("Pano geçmişini temizle", "Clear clipboard history"));
             btnClearClip.Padding = new Thickness(5, 2, 5, 2);
             btnClearClip.Margin = new Thickness(0, 0, 6, 0);
-            btnClearClip.Content = new TextBlock { Text = "🗑", Foreground = HexBrush("#B8A99E"), FontSize = 12 };
+            btnClearClip.Content = Program.BindRes(new TextBlock { Text = "🗑", FontSize = 12 }, TextBlock.ForegroundProperty, "AppTextMuted");
             btnClearClip.Click += (s, e) =>
             {
                 clipboardHistory.Clear();
@@ -7734,7 +8732,7 @@ namespace OpenWidget
                 Padding = new Thickness(7, 2, 7, 2)
             };
             subBoxes.Add(clipCountBadge);
-            txtClipCount = new TextBlock { Text = L("0 öğe", "0 items"), Foreground = HexBrush("#E6DDD6"), FontSize = 11 };
+            txtClipCount = Program.BindRes(new TextBlock { Text = L("0 öğe", "0 items"), FontSize = 11 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             clipCountBadge.Child = txtClipCount;
             Grid.SetColumn(clipCountBadge, 2);
             clipHeader.Children.Add(clipCountBadge);
@@ -7753,13 +8751,12 @@ namespace OpenWidget
                 Visibility = Visibility.Collapsed,
                 IsHitTestVisible = false
             };
-            resizeGripIndicator.Child = new TextBlock
+            resizeGripIndicator.Child = Program.BindRes(new TextBlock
             {
                 Text = "◢",
                 FontSize = 11,
-                Foreground = HexBrush("#E2925C"),
                 Opacity = 0.75
-            };
+            }, TextBlock.ForegroundProperty, "AppAccentFg");
 
             toastPopup = new Popup
             {
@@ -7816,7 +8813,7 @@ namespace OpenWidget
                 <Slider.Template>
                     <ControlTemplate TargetType='Slider'>
                         <Grid VerticalAlignment='Center' Height='18'>
-                            <Border Height='4' CornerRadius='2' Background='#2A211C' VerticalAlignment='Center'/>
+                            <Border Height='4' CornerRadius='2' Background='{DynamicResource AppTrackBg}' VerticalAlignment='Center'/>
                             <Track x:Name='PART_Track'>
                                 <Track.DecreaseRepeatButton>
                                     <RepeatButton Command='Slider.DecreaseLarge'>
@@ -7840,7 +8837,7 @@ namespace OpenWidget
                                     <Thumb>
                                         <Thumb.Template>
                                             <ControlTemplate TargetType='Thumb'>
-                                                <Border Width='14' Height='14' CornerRadius='7' Background='{0}' BorderBrush='#FAF6F2' BorderThickness='2'/>
+                                                <Border Width='14' Height='14' CornerRadius='7' Background='{0}' BorderBrush='{DynamicResource AppTextPrimary}' BorderThickness='2'/>
                                             </ControlTemplate>
                                         </Thumb.Template>
                                     </Thumb>
@@ -7914,17 +8911,16 @@ namespace OpenWidget
             };
             subBoxes.Add(b);
             StackPanel sp = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
-            labelBlock = new TextBlock { Text = label, Foreground = HexBrush("#B8A99E"), FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center };
+            labelBlock = Program.BindRes(new TextBlock { Text = label, FontSize = 10.5, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted");
             sp.Children.Add(labelBlock);
-            valueBlock = new TextBlock
+            valueBlock = Program.BindRes(new TextBlock
             {
                 Text = initialValue,
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12.5,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 2, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Center
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             sp.Children.Add(valueBlock);
             b.Child = sp;
             return b;
@@ -7942,14 +8938,13 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Center
             };
             subBoxes.Add(b);
-            b.Child = new TextBlock
+            b.Child = Program.BindRes(new TextBlock
             {
                 Text = iconText,
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 10,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
-            };
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
             return b;
         }
 
@@ -7963,34 +8958,32 @@ namespace OpenWidget
 
             StackPanel left = new StackPanel { Orientation = Orientation.Horizontal };
             left.Children.Add(CreateMiniIconBadge(icon));
-            labelBlock = new TextBlock { Text = label, Foreground = HexBrush("#F5EFEA"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+            labelBlock = Program.BindRes(new TextBlock { Text = label, FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             left.Children.Add(labelBlock);
             Grid.SetColumn(left, 0);
             g.Children.Add(left);
 
-            detailBlock = new TextBlock
+            detailBlock = Program.BindRes(new TextBlock
             {
                 Text = detail,
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(4, 0, 8, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(detailBlock, 1);
             g.Children.Add(detailBlock);
 
-            Border sparkBox = new Border
+            Border sparkBox = Program.BindRes(new Border
             {
                 Width = 46,
                 Height = 16,
                 CornerRadius = new CornerRadius(3),
-                Background = HexBrush("#1F1916"),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0),
                 ClipToBounds = true
-            };
+            }, Border.BackgroundProperty, "AppTrackBg");
             Canvas c = new Canvas { Width = 46, Height = 16 };
             sparkline = new Polyline { StrokeThickness = 1.6 };
             if (useThemeAccent) accentSparklines.Add(sparkline);
@@ -8029,44 +9022,41 @@ namespace OpenWidget
             FrameworkElement badge = CreateMiniIconBadge(icon);
             Grid.SetColumn(badge, 0);
             left.Children.Add(badge);
-            labelBlock = new TextBlock
+            labelBlock = Program.BindRes(new TextBlock
             {
                 Text = label,
-                Foreground = HexBrush("#F5EFEA"),
                 FontSize = 12,
                 FontWeight = FontWeights.Medium,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(labelBlock, 1);
             left.Children.Add(labelBlock);
             Grid.SetColumn(left, 0);
             g.Children.Add(left);
 
-            detailBlock = new TextBlock
+            detailBlock = Program.BindRes(new TextBlock
             {
                 Text = detail,
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 11,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 Margin = new Thickness(4, 0, 8, 0),
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(detailBlock, 1);
             g.Children.Add(detailBlock);
 
-            Border track = new Border
+            Border track = Program.BindRes(new Border
             {
                 Width = 42,
                 Height = 4,
                 CornerRadius = new CornerRadius(2),
-                Background = HexBrush("#2E2520"),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
-            };
+            }, Border.BackgroundProperty, "AppTrackBg");
             barFill = new Border
             {
                 Width = 20,
@@ -8112,43 +9102,40 @@ namespace OpenWidget
             infoGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             infoGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            labelBlock = new TextBlock
+            labelBlock = Program.BindRes(new TextBlock
             {
                 Text = label,
-                Foreground = HexBrush("#F5EFEA"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Medium,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap,
                 ToolTip = label
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetRow(labelBlock, 0);
             infoGrid.Children.Add(labelBlock);
 
-            detailBlock = new TextBlock
+            detailBlock = Program.BindRes(new TextBlock
             {
                 Text = detail,
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 10,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 TextWrapping = TextWrapping.NoWrap,
                 ToolTip = detail
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetRow(detailBlock, 1);
             infoGrid.Children.Add(detailBlock);
 
             Grid.SetColumn(infoGrid, 1);
             g.Children.Add(infoGrid);
 
-            Border track = new Border
+            Border track = Program.BindRes(new Border
             {
                 Width = 42,
                 Height = 4,
                 CornerRadius = new CornerRadius(2),
-                Background = HexBrush("#2E2520"),
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
-            };
+            }, Border.BackgroundProperty, "AppTrackBg");
             barFill = new Border
             {
                 Width = 20,
@@ -8502,9 +9489,9 @@ namespace OpenWidget
                     else
                     {
                         txtMicHeaderIcon.Text = "🎙";
-                        txtMicHeaderIcon.Foreground = HexBrush("#FAF6F2");
-                        btnMicHeader.Background = HexBrush("#26201D");
-                        btnMicHeader.BorderBrush = Brushes.Transparent;
+                        Program.BindRes(txtMicHeaderIcon, TextBlock.ForegroundProperty, "AppTextPrimary");
+                        Program.BindRes(btnMicHeader, Button.BackgroundProperty, "AppSubBtnBg");
+                        Program.BindRes(btnMicHeader, Button.BorderBrushProperty, "AppSubBtnBorder");
                         btnMicHeader.ToolTip = L("Mikrofon Açık (Susturmak için tıklayın veya Ctrl+Shift+M)", "Microphone Live (Click to mute or Ctrl+Shift+M)");
                     }
                 }
@@ -8666,66 +9653,28 @@ namespace OpenWidget
 
         private void UpdateDraggableButtonUi()
         {
-            if (btnLockDrag != null)
+            Button[] lockBtns = { btnLockDrag, btnCalLockDrag, btnTimerLockDrag, btnTodoLockDrag };
+            double[] lockSizes = { 11.5, 10.5, 10.5, 10.5 };
+            for (int li = 0; li < lockBtns.Length; li++)
             {
-                if (isDraggable)
+                Button lb = lockBtns[li];
+                if (lb == null) continue;
+                TextBlock iconTb = new TextBlock
                 {
-                    btnLockDrag.Content = new TextBlock { Text = "🔓", FontSize = 11.5, Foreground = HexBrush(accentColorHex), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnLockDrag.Background = HexBrush("#33251D");
-                    btnLockDrag.BorderBrush = HexBrush(accentColorHex);
-                    btnLockDrag.ToolTip = L("Taşınabilir & Boyutlandırılabilir Mod Açık (Sabitlemek için tıklayın)", "Draggable & Resizable Mode Active (Click to lock)");
-                }
-                else
+                    Text = isDraggable ? "🔓" : "📌",
+                    FontSize = lockSizes[li],
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Program.BindRes(iconTb, TextBlock.ForegroundProperty, isDraggable ? "AppAccentFg" : "AppTextSecondary");
+                lb.Content = iconTb;
+                Program.BindRes(lb, Button.BackgroundProperty, isDraggable ? "SetActiveBtnBg" : "AppSubBtnBg");
+                Program.BindRes(lb, Button.BorderBrushProperty, isDraggable ? "SetAccentBorder" : "AppSubBtnBorder");
+                if (li == 0)
                 {
-                    btnLockDrag.Content = new TextBlock { Text = "📌", FontSize = 11.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnLockDrag.Background = HexBrush("#26201D");
-                    btnLockDrag.BorderBrush = Brushes.Transparent;
-                    btnLockDrag.ToolTip = L("Sabit Mod (Taşınabilir ve Boyutlandırılabilir Modu Açmak İçin Tıklayın)", "Locked Mode (Click to Enable Draggable & Resizable Mode)");
-                }
-            }
-            if (btnCalLockDrag != null)
-            {
-                if (isDraggable)
-                {
-                    btnCalLockDrag.Content = new TextBlock { Text = "🔓", FontSize = 10.5, Foreground = HexBrush(accentColorHex), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnCalLockDrag.Background = HexBrush("#33251D");
-                    btnCalLockDrag.BorderBrush = HexBrush(accentColorHex);
-                }
-                else
-                {
-                    btnCalLockDrag.Content = new TextBlock { Text = "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnCalLockDrag.Background = HexBrush("#26201D");
-                    btnCalLockDrag.BorderBrush = Brushes.Transparent;
-                }
-            }
-            if (btnTimerLockDrag != null)
-            {
-                if (isDraggable)
-                {
-                    btnTimerLockDrag.Content = new TextBlock { Text = "🔓", FontSize = 10.5, Foreground = HexBrush(accentColorHex), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnTimerLockDrag.Background = HexBrush("#33251D");
-                    btnTimerLockDrag.BorderBrush = HexBrush(accentColorHex);
-                }
-                else
-                {
-                    btnTimerLockDrag.Content = new TextBlock { Text = "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnTimerLockDrag.Background = HexBrush("#26201D");
-                    btnTimerLockDrag.BorderBrush = Brushes.Transparent;
-                }
-            }
-            if (btnTodoLockDrag != null)
-            {
-                if (isDraggable)
-                {
-                    btnTodoLockDrag.Content = new TextBlock { Text = "🔓", FontSize = 10.5, Foreground = HexBrush(accentColorHex), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnTodoLockDrag.Background = HexBrush("#33251D");
-                    btnTodoLockDrag.BorderBrush = HexBrush(accentColorHex);
-                }
-                else
-                {
-                    btnTodoLockDrag.Content = new TextBlock { Text = "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE"), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-                    btnTodoLockDrag.Background = HexBrush("#26201D");
-                    btnTodoLockDrag.BorderBrush = Brushes.Transparent;
+                    lb.ToolTip = isDraggable
+                        ? L("Taşınabilir & Boyutlandırılabilir Mod Açık (Sabitlemek için tıklayın)", "Draggable & Resizable Mode Active (Click to lock)")
+                        : L("Sabit Mod (Taşınabilir ve Boyutlandırılabilir Modu Açmak İçin Tıklayın)", "Locked Mode (Click to Enable Draggable & Resizable Mode)");
                 }
             }
         }
@@ -8781,35 +9730,33 @@ namespace OpenWidget
             Border secCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush("#251F1B"),
-                BorderBrush = HexBrush("#3B302A"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(secCard, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(secCard, Border.BorderBrushProperty, "SetCardBorder");
             StackPanel sp = new StackPanel();
             if (!string.IsNullOrEmpty(sectionTitle))
             {
-                sp.Children.Add(new TextBlock
+                sp.Children.Add(Program.BindRes(new TextBlock
                 {
                     Text = sectionTitle,
-                    Foreground = HexBrush("#FAF6F2"),
                     FontSize = 12,
                     FontWeight = FontWeights.Bold,
                     TextWrapping = TextWrapping.Wrap,
                     Margin = new Thickness(0, 0, 0, string.IsNullOrEmpty(subtitle) ? 8 : 2)
-                });
+                }, TextBlock.ForegroundProperty, "AppTextPrimary"));
             }
             if (!string.IsNullOrEmpty(subtitle))
             {
-                sp.Children.Add(new TextBlock
+                sp.Children.Add(Program.BindRes(new TextBlock
                 {
                     Text = subtitle,
-                    Foreground = HexBrush("#9E8E82"),
                     FontSize = 10.5,
                     TextWrapping = TextWrapping.Wrap,
                     Margin = new Thickness(0, 0, 0, 8)
-                });
+                }, TextBlock.ForegroundProperty, "AppTextMuted"));
             }
             secCard.Child = sp;
             return secCard;
@@ -8848,12 +9795,12 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                Background = HexBrush("#F71B1613"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.5),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(8)
             };
+            Program.BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
             card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.68 };
 
             // 3-Row Grid: Fixed Sticky Header + Segmented Tab Bar + Smooth ScrollViewer Content
@@ -8875,27 +9822,27 @@ namespace OpenWidget
             hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel hdrTitleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
-            hdrTitleStack.Children.Add(new TextBlock
+            hdrTitleStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("⚙ OpenWidget Ayarları", "⚙ OpenWidget Settings"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 15,
                 FontWeight = FontWeights.Bold
-            });
-            hdrTitleStack.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            hdrTitleStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Görünüm, konum, masaüstü eklentileri ve modül düzeni", "Appearance, location, companion widgets & module layout"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 Margin = new Thickness(0, 1, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(hdrTitleStack, 0);
             hdr.Children.Add(hdrTitleStack);
 
-            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat", "Close"));
+            Button btnClose = CreateStyledIconButton("Transparent", "Transparent", L("Kapat", "Close"));
+            Program.BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
             btnClose.Padding = new Thickness(9, 4, 9, 4);
             btnClose.VerticalAlignment = VerticalAlignment.Center;
-            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnClose.Click += (s, e) => settingsWindow.Close();
             Grid.SetColumn(btnClose, 1);
             hdr.Children.Add(btnClose);
@@ -8906,12 +9853,12 @@ namespace OpenWidget
             Border tabShell = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = HexBrush("#14100E"),
-                BorderBrush = HexBrush("#332924"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(3),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(tabShell, Border.BackgroundProperty, "SetShellBg");
+            Program.BindRes(tabShell, Border.BorderBrushProperty, "SetShellBorder");
             UniformGrid tabBar = new UniformGrid { Columns = 3 };
             Button[] tabBtns = new Button[3];
             TextBlock[] tabLbls = new TextBlock[3];
@@ -8973,9 +9920,18 @@ namespace OpenWidget
                 {
                     bool active = (currentSettingsTab == ti);
                     tabPanels[ti].Visibility = active ? Visibility.Visible : Visibility.Collapsed;
-                    tabBtns[ti].Background = HexBrush(active ? "#38281E" : "Transparent");
-                    tabBtns[ti].BorderBrush = HexBrush(active ? accentColorHex : "Transparent");
-                    tabLbls[ti].Foreground = HexBrush(active ? "#FAF6F2" : "#9E8E82");
+                    if (active)
+                    {
+                        Program.BindRes(tabBtns[ti], Button.BackgroundProperty, "SetActiveBtnBg");
+                        Program.BindRes(tabBtns[ti], Button.BorderBrushProperty, "SetAccentBorder");
+                        Program.BindRes(tabLbls[ti], TextBlock.ForegroundProperty, "AppTextPrimary");
+                    }
+                    else
+                    {
+                        tabBtns[ti].Background = Brushes.Transparent;
+                        tabBtns[ti].BorderBrush = Brushes.Transparent;
+                        Program.BindRes(tabLbls[ti], TextBlock.ForegroundProperty, "AppTextMuted");
+                    }
                 }
                 if (syncAccentControls != null) syncAccentControls();
             };
@@ -9001,20 +9957,21 @@ namespace OpenWidget
             langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             langRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            langRow.Children.Add(new TextBlock
+            langRow.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Arayüz Dili", "Interface Language"),
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 10, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextSecondary"));
 
-            Button btnSetTr = CreateStyledIconButton(IsEn ? "#1D1815" : "#38281E", IsEn ? "#4A3C34" : accentColorHex, "Türkçe");
+            Button btnSetTr = CreateStyledIconButton("Transparent", "Transparent", "Türkçe");
+            Program.BindRes(btnSetTr, Button.BackgroundProperty, IsEn ? "SetBtnBg" : "SetActiveBtnBg");
+            Program.BindRes(btnSetTr, Button.BorderBrushProperty, IsEn ? "SetBtnBorder" : "SetAccentBorder");
             btnSetTr.Margin = new Thickness(0, 0, 6, 0);
             btnSetTr.Padding = new Thickness(10, 4, 10, 4);
-            btnSetTr.Content = new TextBlock { Text = "🇹🇷 Türkçe", Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnSetTr.Content = Program.BindRes(new TextBlock { Text = "🇹🇷 Türkçe", FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSetTr.Click += (s, e) =>
             {
                 if (appLanguage != "TR")
@@ -9029,9 +9986,11 @@ namespace OpenWidget
             Grid.SetColumn(btnSetTr, 1);
             langRow.Children.Add(btnSetTr);
 
-            Button btnSetEn = CreateStyledIconButton(IsEn ? "#38281E" : "#1D1815", IsEn ? accentColorHex : "#4A3C34", "English");
+            Button btnSetEn = CreateStyledIconButton("Transparent", "Transparent", "English");
+            Program.BindRes(btnSetEn, Button.BackgroundProperty, IsEn ? "SetActiveBtnBg" : "SetBtnBg");
+            Program.BindRes(btnSetEn, Button.BorderBrushProperty, IsEn ? "SetAccentBorder" : "SetBtnBorder");
             btnSetEn.Padding = new Thickness(10, 4, 10, 4);
-            btnSetEn.Content = new TextBlock { Text = "🇬🇧 English", Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnSetEn.Content = Program.BindRes(new TextBlock { Text = "🇬🇧 English", FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSetEn.Click += (s, e) =>
             {
                 if (appLanguage != "EN")
@@ -9052,32 +10011,32 @@ namespace OpenWidget
             tempUnitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             tempUnitRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            tempUnitRow.Children.Add(new TextBlock
+            tempUnitRow.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Sıcaklık Birimi", "Temperature Unit"),
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 11.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 0, 10, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextSecondary"));
 
-            Button btnSetCelsius = CreateStyledIconButton(!useFahrenheit ? "#38281E" : "#1D1815", !useFahrenheit ? accentColorHex : "#4A3C34", "Celsius (°C)");
+            Button btnSetCelsius = CreateStyledIconButton("Transparent", "Transparent", "Celsius (°C)");
             btnSetCelsius.Margin = new Thickness(0, 0, 6, 0);
             btnSetCelsius.Padding = new Thickness(10, 4, 10, 4);
-            btnSetCelsius.Content = new TextBlock { Text = "°C", Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnSetCelsius.Content = Program.BindRes(new TextBlock { Text = "°C", FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
 
-            Button btnSetFahrenheit = CreateStyledIconButton(useFahrenheit ? "#38281E" : "#1D1815", useFahrenheit ? accentColorHex : "#4A3C34", "Fahrenheit (°F)");
+            Button btnSetFahrenheit = CreateStyledIconButton("Transparent", "Transparent", "Fahrenheit (°F)");
             btnSetFahrenheit.Padding = new Thickness(10, 4, 10, 4);
-            btnSetFahrenheit.Content = new TextBlock { Text = "°F", Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnSetFahrenheit.Content = Program.BindRes(new TextBlock { Text = "°F", FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
 
             Action syncTempUnitButtons = () =>
             {
-                btnSetCelsius.Background = HexBrush(!useFahrenheit ? "#38281E" : "#1D1815");
-                btnSetCelsius.BorderBrush = HexBrush(!useFahrenheit ? accentColorHex : "#4A3C34");
-                btnSetFahrenheit.Background = HexBrush(useFahrenheit ? "#38281E" : "#1D1815");
-                btnSetFahrenheit.BorderBrush = HexBrush(useFahrenheit ? accentColorHex : "#4A3C34");
+                Program.BindRes(btnSetCelsius, Button.BackgroundProperty, !useFahrenheit ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnSetCelsius, Button.BorderBrushProperty, !useFahrenheit ? "SetAccentBorder" : "SetBtnBorder");
+                Program.BindRes(btnSetFahrenheit, Button.BackgroundProperty, useFahrenheit ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnSetFahrenheit, Button.BorderBrushProperty, useFahrenheit ? "SetAccentBorder" : "SetBtnBorder");
             };
+            syncTempUnitButtons();
 
             btnSetCelsius.Click += (s, e) =>
             {
@@ -9108,30 +10067,29 @@ namespace OpenWidget
             tempUnitRow.Children.Add(btnSetFahrenheit);
             langLocStack.Children.Add(tempUnitRow);
 
-            langLocStack.Children.Add(new TextBlock { Text = L("Hava Durumu Konumu (GPS veya Şehir/İlçe Adı)", "Weather Location (GPS or City Name)"), Foreground = HexBrush("#B8A99E"), FontSize = 11, Margin = new Thickness(0, 0, 0, 5) });
+            langLocStack.Children.Add(Program.BindRes(new TextBlock { Text = L("Hava Durumu Konumu (GPS veya Şehir/İlçe Adı)", "Weather Location (GPS or City Name)"), FontSize = 11, Margin = new Thickness(0, 0, 0, 5) }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid locRow = new Grid();
             locRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             locRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             locRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBox txtCity = new TextBox
+            TextBox txtCity = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = locationName,
-                Background = HexBrush("#1C1714"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#4A3C34"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Center
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             Grid.SetColumn(txtCity, 0);
             locRow.Children.Add(txtCity);
 
-            Button btnSaveCity = CreateStyledIconButton("#38281E", accentColorHex, L("Yazılan şehri kaydet", "Save entered city"));
+            Button btnSaveCity = CreateStyledIconButton("Transparent", "Transparent", L("Yazılan şehri kaydet", "Save entered city"));
+            Program.BindRes(btnSaveCity, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnSaveCity, Button.BorderBrushProperty, "SetAccentBorder");
             btnSaveCity.Margin = new Thickness(6, 0, 0, 0);
             btnSaveCity.Padding = new Thickness(10, 5, 10, 5);
-            btnSaveCity.Content = new TextBlock { Text = L("Şehir Ara", "Search"), Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnSaveCity.Content = Program.BindRes(new TextBlock { Text = L("Şehir Ara", "Search"), FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSaveCity.Click += (s, e) =>
             {
                 string q = txtCity.Text.Trim();
@@ -9162,10 +10120,12 @@ namespace OpenWidget
             Grid.SetColumn(btnSaveCity, 1);
             locRow.Children.Add(btnSaveCity);
 
-            Button btnAutoGps = CreateStyledIconButton("#2A221E", "#4A3C34", L("GPS / Konum Servisi ile otomatik bul", "Auto-detect via GPS / Location Services"));
+            Button btnAutoGps = CreateStyledIconButton("Transparent", "Transparent", L("GPS / Konum Servisi ile otomatik bul", "Auto-detect via GPS / Location Services"));
+            Program.BindRes(btnAutoGps, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnAutoGps, Button.BorderBrushProperty, "SetBtnBorder");
             btnAutoGps.Margin = new Thickness(6, 0, 0, 0);
             btnAutoGps.Padding = new Thickness(9, 5, 9, 5);
-            btnAutoGps.Content = new TextBlock { Text = "📍 GPS", Foreground = HexBrush("#FAF6F2"), FontSize = 11 };
+            btnAutoGps.Content = Program.BindRes(new TextBlock { Text = "📍 GPS", FontSize = 11 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnAutoGps.Click += (s, e) =>
             {
                 Task.Run(() =>
@@ -9209,24 +10169,20 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Center
             };
 
-            TextBox txtHexInput = new TextBox
+            TextBox txtHexInput = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = accentColorHex,
-                Background = HexBrush("#1C1714"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#4A3C34"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Center
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
 
             FrameworkElement spectrumPicker = CreateInteractiveSpectrumPicker(accentColorHex, (pickedHex) =>
             {
                 txtHexInput.Text = pickedHex;
                 previewSwatch.Background = HexBrush(pickedHex);
                 ApplyTheme(pickedHex, bgOpacityPercent);
-                card.BorderBrush = HexBrush(pickedHex);
                 syncTabsUi();
             });
             spectrumPicker.HorizontalAlignment = HorizontalAlignment.Center;
@@ -9243,10 +10199,12 @@ namespace OpenWidget
             Grid.SetColumn(txtHexInput, 1);
             colorCustomRow.Children.Add(txtHexInput);
 
-            Button btnApplyHex = CreateStyledIconButton("#38281E", accentColorHex, L("Kodu Uygula", "Apply Hex Code"));
+            Button btnApplyHex = CreateStyledIconButton("Transparent", "Transparent", L("Kodu Uygula", "Apply Hex Code"));
+            Program.BindRes(btnApplyHex, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnApplyHex, Button.BorderBrushProperty, "SetAccentBorder");
             btnApplyHex.Margin = new Thickness(6, 0, 0, 0);
             btnApplyHex.Padding = new Thickness(10, 5, 10, 5);
-            btnApplyHex.Content = new TextBlock { Text = L("Uygula", "Apply"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            btnApplyHex.Content = Program.BindRes(new TextBlock { Text = L("Uygula", "Apply"), FontSize = 11.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnApplyHex.Click += (s, e) =>
             {
                 string val = txtHexInput.Text.Trim();
@@ -9256,7 +10214,6 @@ namespace OpenWidget
                     ParseColor(val);
                     previewSwatch.Background = HexBrush(val);
                     ApplyTheme(val, bgOpacityPercent);
-                    card.BorderBrush = HexBrush(val);
                     syncTabsUi();
                 }
                 catch
@@ -9267,44 +10224,58 @@ namespace OpenWidget
             Grid.SetColumn(btnApplyHex, 2);
             colorCustomRow.Children.Add(btnApplyHex);
 
-            Button btnWinPalette = CreateStyledIconButton("#2A221E", "#4A3C34", L("Gelişmiş Renk Seçici Penceresini Aç", "Open Advanced Color Picker Dialog"));
+            Button btnWinPalette = CreateStyledIconButton("Transparent", "Transparent", L("Gelişmiş Renk Seçici Penceresini Aç", "Open OpenWidget Color Picker & Eyedropper"));
+            Program.BindRes(btnWinPalette, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnWinPalette, Button.BorderBrushProperty, "SetBtnBorder");
             btnWinPalette.Margin = new Thickness(6, 0, 0, 0);
             btnWinPalette.Padding = new Thickness(9, 5, 9, 5);
-            btnWinPalette.Content = new TextBlock { Text = L("🎨 Palet...", "🎨 Palette..."), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5 };
+            btnWinPalette.Content = Program.BindRes(new TextBlock { Text = L("🎨 Palet...", "🎨 Palette..."), FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnWinPalette.Click += (s, e) =>
             {
-                Color cur = ParseColor(accentColorHex);
-                using (var dlg = new System.Windows.Forms.ColorDialog())
-                {
-                    dlg.FullOpen = true;
-                    dlg.AnyColor = true;
-                    dlg.Color = System.Drawing.Color.FromArgb(cur.R, cur.G, cur.B);
-                    if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                string prevHex = accentColorHex;
+                Program.ShowCustomColorPicker(
+                    settingsWindow,
+                    IsEn,
+                    L("Ana Tema Rengi", "Theme Accent Color"),
+                    accentColorHex,
+                    (hex) =>
                     {
-                        string hex = string.Format("#{0:X2}{1:X2}{2:X2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
                         txtHexInput.Text = hex;
                         previewSwatch.Background = HexBrush(hex);
                         ApplyTheme(hex, bgOpacityPercent);
-                        card.BorderBrush = HexBrush(hex);
                         syncTabsUi();
-                    }
-                }
+                    },
+                    (liveHex) =>
+                    {
+                        txtHexInput.Text = liveHex;
+                        previewSwatch.Background = HexBrush(liveHex);
+                        ApplyTheme(liveHex, bgOpacityPercent);
+                    },
+                    () =>
+                    {
+                        txtHexInput.Text = prevHex;
+                        previewSwatch.Background = HexBrush(prevHex);
+                        ApplyTheme(prevHex, bgOpacityPercent);
+                        syncTabsUi();
+                    },
+                    ShowToast);
             };
             Grid.SetColumn(btnWinPalette, 3);
             colorCustomRow.Children.Add(btnWinPalette);
             colorSecStack.Children.Add(colorCustomRow);
 
-            Button btnMatchWallpaper = CreateStretchSettingsButton("#2A221E", "#4A3C34", L("Mevcut masaüstü duvar kağıdınızdan uyumlu bir vurgu rengi çıkarır", "Extracts a balanced accent color from your current desktop wallpaper"));
+            Button btnMatchWallpaper = CreateStretchSettingsButton("Transparent", "Transparent", L("Mevcut masaüstü duvar kağıdınızdan uyumlu bir vurgu rengi çıkarır", "Extracts a balanced accent color from your current desktop wallpaper"));
+            Program.BindRes(btnMatchWallpaper, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnMatchWallpaper, Button.BorderBrushProperty, "SetBtnBorder");
             btnMatchWallpaper.Margin = new Thickness(0, 0, 0, 10);
             btnMatchWallpaper.Padding = new Thickness(10, 6, 10, 6);
-            btnMatchWallpaper.Content = new TextBlock
+            btnMatchWallpaper.Content = Program.BindRes(new TextBlock
             {
                 Text = L("🖼 Duvar Kağıdımdan Al", "🖼 Match Wallpaper"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Center
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnMatchWallpaper.Click += (s, e) =>
             {
                 string wpPath = GetCurrentDesktopWallpaperPath();
@@ -9314,7 +10285,6 @@ namespace OpenWidget
                     txtHexInput.Text = extractedHex;
                     previewSwatch.Background = HexBrush(extractedHex);
                     ApplyTheme(extractedHex, bgOpacityPercent);
-                    card.BorderBrush = HexBrush(extractedHex);
                     syncTabsUi();
                     ShowToast(L("🖼 Duvar kağıdı rengi uygulandı: ", "🖼 Wallpaper accent applied: ") + extractedHex);
                 }
@@ -9349,13 +10319,296 @@ namespace OpenWidget
                     txtHexInput.Text = hex;
                     previewSwatch.Background = HexBrush(hex);
                     ApplyTheme(hex, bgOpacityPercent);
-                    card.BorderBrush = HexBrush(hex);
                     syncTabsUi();
                 };
                 swatchGrid.Children.Add(sw);
             }
             colorSecStack.Children.Add(swatchGrid);
             tabPanels[0].Children.Add(colorSecCard);
+
+            // Surface Tint Card
+            Border surfaceSecCard = CreateSettingsSectionCard(
+                L("🖌 Arka Plan / Yüzey Tonu", "🖌 Background / Surface Tint"),
+                L("Kartların, ayar pencerelerinin ve alt butonların tonunu vurgudan bağımsız seçin", "Customize card, settings & panel surface tint independently from accent color"));
+            StackPanel surfaceSecStack = (StackPanel)surfaceSecCard.Child;
+
+            Grid surfaceStatusRow = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+            surfaceStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            surfaceStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            surfaceStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border surfaceStatusDot = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(surfaceStatusDot, 0);
+            surfaceStatusRow.Children.Add(surfaceStatusDot);
+
+            TextBlock txtSurfaceStatus = Program.BindRes(new TextBlock
+            {
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
+            Grid.SetColumn(txtSurfaceStatus, 1);
+            surfaceStatusRow.Children.Add(txtSurfaceStatus);
+
+            Button btnSurfaceFollow = CreateStyledIconButton("Transparent", "Transparent", L("Yüzey tonunu otomatik olarak ana tema rengine bağla", "Automatically match surface tint to Theme Accent Color"));
+            Program.BindRes(btnSurfaceFollow, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnSurfaceFollow, Button.BorderBrushProperty, "SetBtnBorder");
+            btnSurfaceFollow.Padding = new Thickness(8, 4, 8, 4);
+            btnSurfaceFollow.Content = Program.BindRes(new TextBlock { Text = L("↺ Tema Rengini Takip Et", "↺ Follow Accent"), FontSize = 10, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Grid.SetColumn(btnSurfaceFollow, 2);
+            surfaceStatusRow.Children.Add(btnSurfaceFollow);
+            surfaceSecStack.Children.Add(surfaceStatusRow);
+
+            string[] surfacePresets = { "#18181B", "#1E293B", "#292524", "#1C2526", "#1E1B2E", "#271C24", "#16241E", "#38BDF8" };
+            List<Border> surfaceSwatches = new List<Border>();
+            Grid surfacePickRow = new Grid();
+            surfacePickRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            surfacePickRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            UniformGrid surfaceUg = new UniformGrid { Columns = 8, VerticalAlignment = VerticalAlignment.Center };
+            Action syncSurfaceUi = () =>
+            {
+                bool autoFollow = string.IsNullOrWhiteSpace(surfaceTintHex);
+                string dispHex = autoFollow ? accentColorHex : surfaceTintHex;
+                surfaceStatusDot.Background = HexBrush(dispHex);
+                txtSurfaceStatus.Text = autoFollow
+                    ? L("Tema rengini takip ediyor", "Following accent color")
+                    : dispHex;
+                for (int si = 0; si < surfaceSwatches.Count; si++)
+                {
+                    bool match = !autoFollow && surfacePresets[si].Equals(surfaceTintHex, StringComparison.OrdinalIgnoreCase);
+                    surfaceSwatches[si].BorderThickness = new Thickness(match ? 2 : 0.6);
+                }
+            };
+            btnSurfaceFollow.Click += (s, e) =>
+            {
+                surfaceTintHex = "";
+                ApplyTheme(accentColorHex, bgOpacityPercent);
+                syncTabsUi();
+                syncSurfaceUi();
+            };
+
+            for (int si = 0; si < surfacePresets.Length; si++)
+            {
+                string sh = surfacePresets[si];
+                Border ssw = new Border
+                {
+                    Width = 24,
+                    Height = 24,
+                    CornerRadius = new CornerRadius(12),
+                    Background = HexBrush(sh),
+                    BorderBrush = Brushes.White,
+                    BorderThickness = new Thickness(0.6),
+                    Cursor = Cursors.Hand,
+                    ToolTip = sh
+                };
+                surfaceSwatches.Add(ssw);
+                ssw.MouseLeftButtonDown += (s, e) =>
+                {
+                    surfaceTintHex = sh;
+                    ApplyTheme(accentColorHex, bgOpacityPercent);
+                    syncTabsUi();
+                    syncSurfaceUi();
+                };
+                surfaceUg.Children.Add(ssw);
+            }
+            Grid.SetColumn(surfaceUg, 0);
+            surfacePickRow.Children.Add(surfaceUg);
+
+            Button btnSurfaceCustom = CreateStyledIconButton("Transparent", "Transparent", L("Özel yüzey tonu seç", "Pick custom surface tint color"));
+            Program.BindRes(btnSurfaceCustom, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnSurfaceCustom, Button.BorderBrushProperty, "SetBtnBorder");
+            btnSurfaceCustom.Margin = new Thickness(8, 0, 0, 0);
+            btnSurfaceCustom.Padding = new Thickness(8, 4, 8, 4);
+            btnSurfaceCustom.Content = Program.BindRes(new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            btnSurfaceCustom.Click += (s, e) =>
+            {
+                string prevSurface = surfaceTintHex;
+                string startHex = string.IsNullOrWhiteSpace(surfaceTintHex) ? accentColorHex : surfaceTintHex;
+                Program.ShowCustomColorPicker(
+                    settingsWindow,
+                    IsEn,
+                    L("Arka Plan / Yüzey Tonu", "Background / Surface Tint"),
+                    startHex,
+                    (hex) =>
+                    {
+                        surfaceTintHex = hex;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncTabsUi();
+                        syncSurfaceUi();
+                    },
+                    (liveHex) =>
+                    {
+                        surfaceTintHex = liveHex;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncSurfaceUi();
+                    },
+                    () =>
+                    {
+                        surfaceTintHex = prevSurface;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncTabsUi();
+                        syncSurfaceUi();
+                    },
+                    ShowToast);
+            };
+            Grid.SetColumn(btnSurfaceCustom, 1);
+            surfacePickRow.Children.Add(btnSurfaceCustom);
+            surfaceSecStack.Children.Add(surfacePickRow);
+            syncSurfaceUi();
+            tabPanels[0].Children.Add(surfaceSecCard);
+
+            // Text & Icon Color Card
+            Border textSecCard = CreateSettingsSectionCard(
+                L("🔤 Yazı & İkon Rengi", "🔤 Text & Icon Color"),
+                L("Tüm widgetlardaki başlıkların, metinlerin ve ikonların rengini özelleştirin", "Customize primary text, labels & icon colors across all widgets"));
+            StackPanel textSecStack = (StackPanel)textSecCard.Child;
+
+            Grid textStatusRow = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+            textStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            textStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            textStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border textStatusDot = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(9),
+                BorderBrush = Brushes.White,
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(textStatusDot, 0);
+            textStatusRow.Children.Add(textStatusDot);
+
+            TextBlock txtTextColorStatus = Program.BindRes(new TextBlock
+            {
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
+            Grid.SetColumn(txtTextColorStatus, 1);
+            textStatusRow.Children.Add(txtTextColorStatus);
+
+            Button btnTextReset = CreateStyledIconButton("Transparent", "Transparent", L("Varsayılan saf beyaz yazı rengine dön (#FAF9F7)", "Reset to crisp default white (#FAF9F7)"));
+            Program.BindRes(btnTextReset, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnTextReset, Button.BorderBrushProperty, "SetBtnBorder");
+            btnTextReset.Padding = new Thickness(8, 4, 8, 4);
+            btnTextReset.Content = Program.BindRes(new TextBlock { Text = L("↺ Varsayılan Beyaz", "↺ Default White"), FontSize = 10, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Grid.SetColumn(btnTextReset, 2);
+            textStatusRow.Children.Add(btnTextReset);
+            textSecStack.Children.Add(textStatusRow);
+
+            string[] textPresets = { "#FAF9F7", "#E2E8F0", "#FDE68A", "#A7F3D0", "#BAE6FD", "#DDD6FE", "#FECDD3", "#FDBA74" };
+            List<Border> textSwatches = new List<Border>();
+            Grid textPickRow = new Grid();
+            textPickRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            textPickRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            UniformGrid textUg = new UniformGrid { Columns = 8, VerticalAlignment = VerticalAlignment.Center };
+            Action syncTextColorUi = () =>
+            {
+                bool isDef = string.IsNullOrWhiteSpace(textColorHex);
+                string dispHex = isDef ? "#FAF9F7" : textColorHex;
+                textStatusDot.Background = HexBrush(dispHex);
+                txtTextColorStatus.Text = isDef
+                    ? L("Varsayılan Beyaz (#FAF9F7)", "Default White (#FAF9F7)")
+                    : dispHex;
+                for (int ti = 0; ti < textSwatches.Count; ti++)
+                {
+                    bool match = textPresets[ti].Equals(dispHex, StringComparison.OrdinalIgnoreCase);
+                    textSwatches[ti].BorderThickness = new Thickness(match ? 2 : 0.6);
+                }
+            };
+            btnTextReset.Click += (s, e) =>
+            {
+                textColorHex = "";
+                ApplyTheme(accentColorHex, bgOpacityPercent);
+                syncTabsUi();
+                syncTextColorUi();
+            };
+
+            for (int ti = 0; ti < textPresets.Length; ti++)
+            {
+                string th = textPresets[ti];
+                Border tsw = new Border
+                {
+                    Width = 24,
+                    Height = 24,
+                    CornerRadius = new CornerRadius(12),
+                    Background = HexBrush(th),
+                    BorderBrush = HexBrush("#99FFFFFF"),
+                    BorderThickness = new Thickness(0.6),
+                    Cursor = Cursors.Hand,
+                    ToolTip = th
+                };
+                textSwatches.Add(tsw);
+                tsw.MouseLeftButtonDown += (s, e) =>
+                {
+                    textColorHex = th;
+                    ApplyTheme(accentColorHex, bgOpacityPercent);
+                    syncTabsUi();
+                    syncTextColorUi();
+                };
+                textUg.Children.Add(tsw);
+            }
+            Grid.SetColumn(textUg, 0);
+            textPickRow.Children.Add(textUg);
+
+            Button btnTextCustom = CreateStyledIconButton("Transparent", "Transparent", L("Özel yazı & ikon rengi seç", "Pick custom text & icon color"));
+            Program.BindRes(btnTextCustom, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnTextCustom, Button.BorderBrushProperty, "SetBtnBorder");
+            btnTextCustom.Margin = new Thickness(8, 0, 0, 0);
+            btnTextCustom.Padding = new Thickness(8, 4, 8, 4);
+            btnTextCustom.Content = Program.BindRes(new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            btnTextCustom.Click += (s, e) =>
+            {
+                string prevTextHex = textColorHex;
+                string startHex = string.IsNullOrWhiteSpace(textColorHex) ? "#FAF9F7" : textColorHex;
+                Program.ShowCustomColorPicker(
+                    settingsWindow,
+                    IsEn,
+                    L("Yazı & İkon Rengi", "Text & Icon Color"),
+                    startHex,
+                    (hex) =>
+                    {
+                        textColorHex = hex;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncTabsUi();
+                        syncTextColorUi();
+                    },
+                    (liveHex) =>
+                    {
+                        textColorHex = liveHex;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncTextColorUi();
+                    },
+                    () =>
+                    {
+                        textColorHex = prevTextHex;
+                        ApplyTheme(accentColorHex, bgOpacityPercent);
+                        syncTabsUi();
+                        syncTextColorUi();
+                    },
+                    ShowToast);
+            };
+            Grid.SetColumn(btnTextCustom, 1);
+            textPickRow.Children.Add(btnTextCustom);
+            textSecStack.Children.Add(textPickRow);
+            syncTextColorUi();
+            tabPanels[0].Children.Add(textSecCard);
 
             // Opacity & Fit Card
             Border opSecCard = CreateSettingsSectionCard(L("🪟 Saydamlık & Pencere", "🪟 Opacity & Window"), L("Arka plan saydamlığını ve widget boyutunu ayarlayın", "Adjust background transparency & main widget height"));
@@ -9364,8 +10617,8 @@ namespace OpenWidget
             Grid opRow = new Grid { Margin = new Thickness(0, 0, 0, 4) };
             opRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             opRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            opRow.Children.Add(new TextBlock { Text = L("Arka Plan Opaklığı", "Background Opacity"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 });
-            TextBlock txtOpVal = new TextBlock { Text = IsEn ? (bgOpacityPercent + "%") : ("%" + bgOpacityPercent), Foreground = HexBrush("#FAF6F2"), FontSize = 12, FontWeight = FontWeights.Bold };
+            opRow.Children.Add(Program.BindRes(new TextBlock { Text = L("Arka Plan Opaklığı", "Background Opacity"), FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            TextBlock txtOpVal = Program.BindRes(new TextBlock { Text = IsEn ? (bgOpacityPercent + "%") : ("%" + bgOpacityPercent), FontSize = 12, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(txtOpVal, 1);
             opRow.Children.Add(txtOpVal);
             opSecStack.Children.Add(opRow);
@@ -9385,24 +10638,28 @@ namespace OpenWidget
                 };
                 opSliderHost.Child = slOpacity;
             };
-            string lastSyncedAccent = accentColorHex;
+            string lastSyncedThemeKey = accentColorHex + "|" + (surfaceTintHex ?? "") + "|" + (textColorHex ?? "");
             syncAccentControls = () =>
             {
-                if (!string.Equals(lastSyncedAccent, accentColorHex, StringComparison.OrdinalIgnoreCase))
+                string curThemeKey = accentColorHex + "|" + (surfaceTintHex ?? "") + "|" + (textColorHex ?? "");
+                if (!string.Equals(lastSyncedThemeKey, curThemeKey, StringComparison.OrdinalIgnoreCase))
                 {
-                    lastSyncedAccent = accentColorHex;
+                    lastSyncedThemeKey = curThemeKey;
                     ApplyThinDarkScrollBarStyle(settingsScroll);
-                    btnApplyHex.BorderBrush = HexBrush(accentColorHex);
                     rebuildOpacitySlider();
+                    syncSurfaceUi();
+                    syncTextColorUi();
                 }
             };
             rebuildOpacitySlider();
             opSecStack.Children.Add(opSliderHost);
 
-            Button btnFit = CreateStyledIconButton("#2E241E", "#4A3C34", L("Widget boyunu içerik kadar küçült/sığdır", "Auto-fit widget height to content"));
+            Button btnFit = CreateStyledIconButton("Transparent", "Transparent", L("Widget boyunu içerik kadar küçült/sığdır", "Auto-fit widget height to content"));
+            Program.BindRes(btnFit, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnFit, Button.BorderBrushProperty, "SetBtnBorder");
             btnFit.Margin = new Thickness(0, 4, 0, 0);
             btnFit.Padding = new Thickness(10, 7, 10, 7);
-            btnFit.Content = new TextBlock { Text = L("📐 Widget Yüksekliğini İçeriğe Sığdır", "📐 Auto-Fit Widget Height to Content"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Medium };
+            btnFit.Content = Program.BindRes(new TextBlock { Text = L("📐 Widget Yüksekliğini İçeriğe Sığdır", "📐 Auto-Fit Widget Height to Content"), FontSize = 11.5, FontWeight = FontWeights.Medium }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnFit.Click += (s, e) =>
             {
                 FitHeightToContentIfCompact();
@@ -9417,97 +10674,91 @@ namespace OpenWidget
             Border calCompanionCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush(showCalendarWidget ? "#2C221C" : "#221C18"),
-                BorderBrush = HexBrush(showCalendarWidget ? accentColorHex : "#3B302A"),
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(calCompanionCard, Border.BackgroundProperty, showCalendarWidget ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(calCompanionCard, Border.BorderBrushProperty, showCalendarWidget ? "SetAccentBorder" : "SetCardBorder");
             StackPanel calCompanionStack = new StackPanel();
             Grid calCompanionTop = new Grid();
             calCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             calCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel calCompanionInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-            calCompanionInfo.Children.Add(new TextBlock
+            calCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("📅 Takvim Widget'ı (iCal Destekli)", "📅 Calendar Widget (iCal Sync)"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
-            });
-            calCompanionInfo.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            calCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Aylık takvim, iCal (.ics) senkronizasyonu ve hızlı etkinlik ekleme", "Monthly desktop calendar with iCal (.ics) sync & quick event capture"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(calCompanionInfo, 0);
             calCompanionTop.Children.Add(calCompanionInfo);
 
-            Button btnToggleCalWidget = CreateStyledIconButton(
-                showCalendarWidget ? "#38281E" : "#1D1815",
-                showCalendarWidget ? accentColorHex : "#3E322B",
-                L("Takvim masaüstü widget'ını aç veya kapat", "Enable or disable the Calendar desktop widget"));
+            Button btnToggleCalWidget = CreateStyledIconButton("Transparent", "Transparent", L("Takvim masaüstü widget'ını aç veya kapat", "Enable or disable the Calendar desktop widget"));
+            Program.BindRes(btnToggleCalWidget, Button.BackgroundProperty, showCalendarWidget ? "SetActiveBtnBg" : "SetBtnBg");
+            Program.BindRes(btnToggleCalWidget, Button.BorderBrushProperty, showCalendarWidget ? "SetAccentBorder" : "SetBtnBorder");
             btnToggleCalWidget.Padding = new Thickness(11, 5, 11, 5);
             btnToggleCalWidget.MinWidth = 72;
             btnToggleCalWidget.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleCalWidget = new TextBlock
+            TextBlock txtToggleCalWidget = Program.BindRes(new TextBlock
             {
                 Text = showCalendarWidget ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                Foreground = HexBrush(showCalendarWidget ? "#FAF6F2" : "#8E7F74"),
                 FontSize = 11,
                 FontWeight = FontWeights.Bold
-            };
+            }, TextBlock.ForegroundProperty, showCalendarWidget ? "AppTextPrimary" : "AppTextDim");
             btnToggleCalWidget.Content = txtToggleCalWidget;
             btnToggleCalWidget.Click += (s, e) =>
             {
                 SetCalendarWidgetVisible(!showCalendarWidget);
-                calCompanionCard.Background = HexBrush(showCalendarWidget ? "#2C221C" : "#221C18");
-                calCompanionCard.BorderBrush = HexBrush(showCalendarWidget ? accentColorHex : "#3B302A");
-                btnToggleCalWidget.Background = HexBrush(showCalendarWidget ? "#38281E" : "#1D1815");
-                btnToggleCalWidget.BorderBrush = HexBrush(showCalendarWidget ? accentColorHex : "#3E322B");
+                Program.BindRes(calCompanionCard, Border.BackgroundProperty, showCalendarWidget ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(calCompanionCard, Border.BorderBrushProperty, showCalendarWidget ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleCalWidget, Button.BackgroundProperty, showCalendarWidget ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnToggleCalWidget, Button.BorderBrushProperty, showCalendarWidget ? "SetAccentBorder" : "SetBtnBorder");
                 txtToggleCalWidget.Text = showCalendarWidget ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                txtToggleCalWidget.Foreground = HexBrush(showCalendarWidget ? "#FAF6F2" : "#8E7F74");
+                Program.BindRes(txtToggleCalWidget, TextBlock.ForegroundProperty, showCalendarWidget ? "AppTextPrimary" : "AppTextDim");
             };
             Grid.SetColumn(btnToggleCalWidget, 1);
             calCompanionTop.Children.Add(btnToggleCalWidget);
             calCompanionStack.Children.Add(calCompanionTop);
 
-            calCompanionStack.Children.Add(new TextBlock
+            calCompanionStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Google Takvim Gizli iCal (.ics) Adresi (İsteğe Bağlı)", "Google Calendar Secret iCal (.ics) URL (Optional)"),
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 10, 0, 4)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid calIcalRow = new Grid();
             calIcalRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             calIcalRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBox txtIcalUrl = new TextBox
+            TextBox txtIcalUrl = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = string.IsNullOrEmpty(calendarSecretIcalUrl) ? "" : calendarSecretIcalUrl,
-                Background = HexBrush("#1C1714"),
-                Foreground = HexBrush("#E6DDD6"),
-                BorderBrush = HexBrush("#3E322B"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(7, 4, 7, 4),
                 FontSize = 10.5,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 ToolTip = L("Google Takvim Ayarları -> 'iCal biçimindeki gizli adres' (.ics) linkini buraya yapıştırabilirsiniz", "Paste your Google Calendar 'Secret address in iCal format' (.ics) URL here")
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             Grid.SetColumn(txtIcalUrl, 0);
             calIcalRow.Children.Add(txtIcalUrl);
 
-            Button btnSaveIcal = CreateStyledIconButton("#2E241E", "#4A3C34", L("iCal adresini kaydet ve senkronize et", "Save & sync iCal feed"));
+            Button btnSaveIcal = CreateStyledIconButton("Transparent", "Transparent", L("iCal adresini kaydet ve senkronize et", "Save & sync iCal feed"));
+            Program.BindRes(btnSaveIcal, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnSaveIcal, Button.BorderBrushProperty, "SetBtnBorder");
             btnSaveIcal.Margin = new Thickness(6, 0, 0, 0);
             btnSaveIcal.Padding = new Thickness(10, 4, 10, 4);
-            btnSaveIcal.Content = new TextBlock { Text = L("🔗 Kaydet", "🔗 Save"), Foreground = HexBrush("#E6DDD6"), FontSize = 10.5, FontWeight = FontWeights.SemiBold };
+            btnSaveIcal.Content = Program.BindRes(new TextBlock { Text = L("🔗 Kaydet", "🔗 Save"), FontSize = 10.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSaveIcal.Click += (s, e) =>
             {
                 calendarSecretIcalUrl = txtIcalUrl.Text.Trim();
@@ -9526,60 +10777,56 @@ namespace OpenWidget
             Border timerCompanionCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush(showTimerWidget ? "#2C221C" : "#221C18"),
-                BorderBrush = HexBrush(showTimerWidget ? accentColorHex : "#3B302A"),
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(timerCompanionCard, Border.BackgroundProperty, showTimerWidget ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(timerCompanionCard, Border.BorderBrushProperty, showTimerWidget ? "SetAccentBorder" : "SetCardBorder");
             Grid timerCompanionTop = new Grid();
             timerCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             timerCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel timerCompanionInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-            timerCompanionInfo.Children.Add(new TextBlock
+            timerCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("⏱ Aktivite Widgeti", "⏱ Activity Widget"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
-            });
-            timerCompanionInfo.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            timerCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Normal zamanlayıcı, otomatik oyun algılayan Eğlence Modu, Pomodoro, günlük not ve yıllık aktivite ısı haritası", "Stopwatch, auto game-detecting Gaming mode, Study Pomodoro, daily journal & yearly activity heatmap"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(timerCompanionInfo, 0);
             timerCompanionTop.Children.Add(timerCompanionInfo);
 
-            Button btnToggleTimerWidget = CreateStyledIconButton(
-                showTimerWidget ? "#38281E" : "#1D1815",
-                showTimerWidget ? accentColorHex : "#3E322B",
-                L("Aktivite masaüstü widget'ını aç veya kapat", "Enable or disable the Activity desktop widget"));
+            Button btnToggleTimerWidget = CreateStyledIconButton("Transparent", "Transparent", L("Aktivite masaüstü widget'ını aç veya kapat", "Enable or disable the Activity desktop widget"));
+            Program.BindRes(btnToggleTimerWidget, Button.BackgroundProperty, showTimerWidget ? "SetActiveBtnBg" : "SetBtnBg");
+            Program.BindRes(btnToggleTimerWidget, Button.BorderBrushProperty, showTimerWidget ? "SetAccentBorder" : "SetBtnBorder");
             btnToggleTimerWidget.Padding = new Thickness(11, 5, 11, 5);
             btnToggleTimerWidget.MinWidth = 72;
             btnToggleTimerWidget.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleTimerWidget = new TextBlock
+            TextBlock txtToggleTimerWidget = Program.BindRes(new TextBlock
             {
                 Text = showTimerWidget ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                Foreground = HexBrush(showTimerWidget ? "#FAF6F2" : "#8E7F74"),
                 FontSize = 11,
                 FontWeight = FontWeights.Bold
-            };
+            }, TextBlock.ForegroundProperty, showTimerWidget ? "AppTextPrimary" : "AppTextDim");
             btnToggleTimerWidget.Content = txtToggleTimerWidget;
             btnToggleTimerWidget.Click += (s, e) =>
             {
                 SetTimerWidgetVisible(!showTimerWidget);
-                timerCompanionCard.Background = HexBrush(showTimerWidget ? "#2C221C" : "#221C18");
-                timerCompanionCard.BorderBrush = HexBrush(showTimerWidget ? accentColorHex : "#3B302A");
-                btnToggleTimerWidget.Background = HexBrush(showTimerWidget ? "#38281E" : "#1D1815");
-                btnToggleTimerWidget.BorderBrush = HexBrush(showTimerWidget ? accentColorHex : "#3E322B");
+                Program.BindRes(timerCompanionCard, Border.BackgroundProperty, showTimerWidget ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(timerCompanionCard, Border.BorderBrushProperty, showTimerWidget ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleTimerWidget, Button.BackgroundProperty, showTimerWidget ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnToggleTimerWidget, Button.BorderBrushProperty, showTimerWidget ? "SetAccentBorder" : "SetBtnBorder");
                 txtToggleTimerWidget.Text = showTimerWidget ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                txtToggleTimerWidget.Foreground = HexBrush(showTimerWidget ? "#FAF6F2" : "#8E7F74");
+                Program.BindRes(txtToggleTimerWidget, TextBlock.ForegroundProperty, showTimerWidget ? "AppTextPrimary" : "AppTextDim");
             };
             Grid.SetColumn(btnToggleTimerWidget, 1);
             timerCompanionTop.Children.Add(btnToggleTimerWidget);
@@ -9590,53 +10837,52 @@ namespace OpenWidget
             Border todoCompanionCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush(todoWidgetMode != 2 ? "#2C221C" : "#221C18"),
-                BorderBrush = HexBrush(todoWidgetMode != 2 ? accentColorHex : "#3B302A"),
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(todoCompanionCard, Border.BackgroundProperty, todoWidgetMode != 2 ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(todoCompanionCard, Border.BorderBrushProperty, todoWidgetMode != 2 ? "SetAccentBorder" : "SetCardBorder");
             StackPanel todoCompStack = new StackPanel();
             Grid todoCompanionTop = new Grid();
             todoCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             todoCompanionTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel todoCompanionInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
-            todoCompanionInfo.Children.Add(new TextBlock
+            todoCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("✓ Yapılacaklar (To-Do List)", "✓ To-Do List"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
-            });
-            todoCompanionInfo.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            todoCompanionInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Öncelik kademeli akıllı masaüstü yapılacaklar listesi ve tamamlanan görev arşivi", "Smart desktop to-do widget with priority tiers & completed task archive"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(todoCompanionInfo, 0);
             todoCompanionTop.Children.Add(todoCompanionInfo);
 
-            Button btnOpenTodoModalFromSettings = CreateStyledIconButton("#2E241E", "#4A3C34", L("Görev Ekle / Tamamlananlar Geçmişini Aç", "Add Task / Open Completed History"));
+            Button btnOpenTodoModalFromSettings = CreateStyledIconButton("Transparent", "Transparent", L("Görev Ekle / Tamamlananlar Geçmişini Aç", "Add Task / Open Completed History"));
+            Program.BindRes(btnOpenTodoModalFromSettings, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnOpenTodoModalFromSettings, Button.BorderBrushProperty, "SetBtnBorder");
             btnOpenTodoModalFromSettings.Padding = new Thickness(10, 5, 10, 5);
             btnOpenTodoModalFromSettings.VerticalAlignment = VerticalAlignment.Center;
-            btnOpenTodoModalFromSettings.Content = new TextBlock { Text = L("+ Görev / Geçmiş", "+ Task / History"), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold };
+            btnOpenTodoModalFromSettings.Content = Program.BindRes(new TextBlock { Text = L("+ Görev / Geçmiş", "+ Task / History"), FontSize = 10.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnOpenTodoModalFromSettings.Click += (s, e) => OpenTodoEditorWindow(null, 0);
             Grid.SetColumn(btnOpenTodoModalFromSettings, 1);
             todoCompanionTop.Children.Add(btnOpenTodoModalFromSettings);
             todoCompStack.Children.Add(todoCompanionTop);
 
-            todoCompStack.Children.Add(new TextBlock
+            todoCompStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Masaüstü Görünürlük Modu", "Desktop Visibility Mode"),
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 10.5,
                 Margin = new Thickness(0, 10, 0, 5)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             UniformGrid todoModeGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 8) };
             string[] todoModeNames = {
                 L("Akıllı (Görev varken)", "Smart (When Active)"),
@@ -9649,18 +10895,18 @@ namespace OpenWidget
                 for (int mi = 0; mi < 3; mi++)
                 {
                     bool active = (todoWidgetMode == mi);
-                    todoModeBtns[mi].Background = HexBrush(active ? "#38281E" : "#1D1815");
-                    todoModeBtns[mi].BorderBrush = HexBrush(active ? accentColorHex : "#3E322B");
+                    Program.BindRes(todoModeBtns[mi], Button.BackgroundProperty, active ? "SetActiveBtnBg" : "SetBtnBg");
+                    Program.BindRes(todoModeBtns[mi], Button.BorderBrushProperty, active ? "SetAccentBorder" : "SetBtnBorder");
                     TextBlock tb = todoModeBtns[mi].Content as TextBlock;
-                    if (tb != null) tb.Foreground = HexBrush(active ? "#FAF6F2" : "#9E8E82");
+                    if (tb != null) Program.BindRes(tb, TextBlock.ForegroundProperty, active ? "AppTextPrimary" : "AppTextMuted");
                 }
-                todoCompanionCard.Background = HexBrush(todoWidgetMode != 2 ? "#2C221C" : "#221C18");
-                todoCompanionCard.BorderBrush = HexBrush(todoWidgetMode != 2 ? accentColorHex : "#3B302A");
+                Program.BindRes(todoCompanionCard, Border.BackgroundProperty, todoWidgetMode != 2 ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(todoCompanionCard, Border.BorderBrushProperty, todoWidgetMode != 2 ? "SetAccentBorder" : "SetCardBorder");
             };
             for (int mi = 0; mi < 3; mi++)
             {
                 int idx = mi;
-                Button mb = CreateStretchSettingsButton("#1D1815", "#3E322B", todoModeNames[mi]);
+                Button mb = CreateStretchSettingsButton("Transparent", "Transparent", todoModeNames[mi]);
                 mb.Padding = new Thickness(6, 5, 6, 5);
                 mb.Margin = new Thickness(mi == 0 ? 0 : 3, 0, mi == 2 ? 0 : 3, 0);
                 mb.Content = new TextBlock { Text = todoModeNames[mi], FontSize = 10, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -9680,10 +10926,12 @@ namespace OpenWidget
             Grid todoColorsHdr = new Grid { Margin = new Thickness(0, 4, 0, 4) };
             todoColorsHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             todoColorsHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            todoColorsHdr.Children.Add(new TextBlock { Text = L("Öncelik Kademesi Renkleri", "Priority Tier Colors"), Foreground = HexBrush("#B8A99E"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center });
-            Button btnResetTodoColors = CreateStyledIconButton("#26201D", "#3E322B", L("Renkleri varsayılanlara döndür (Kırmızı / Yeşil / Mavi)", "Reset priority colors to defaults (Red / Green / Blue)"));
+            todoColorsHdr.Children.Add(Program.BindRes(new TextBlock { Text = L("Öncelik Kademesi Renkleri", "Priority Tier Colors"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            Button btnResetTodoColors = CreateStyledIconButton("Transparent", "Transparent", L("Renkleri varsayılanlara döndür (Kırmızı / Yeşil / Mavi)", "Reset priority colors to defaults (Red / Green / Blue)"));
+            Program.BindRes(btnResetTodoColors, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnResetTodoColors, Button.BorderBrushProperty, "SetBtnBorder");
             btnResetTodoColors.Padding = new Thickness(7, 2, 7, 2);
-            btnResetTodoColors.Content = new TextBlock { Text = L("↺ Varsayılanlar", "↺ Reset"), Foreground = HexBrush("#C7B9AE"), FontSize = 9.5, FontWeight = FontWeights.SemiBold };
+            btnResetTodoColors.Content = Program.BindRes(new TextBlock { Text = L("↺ Varsayılanlar", "↺ Reset"), FontSize = 9.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             Grid.SetColumn(btnResetTodoColors, 1);
             todoColorsHdr.Children.Add(btnResetTodoColors);
             todoCompStack.Children.Add(todoColorsHdr);
@@ -9705,7 +10953,7 @@ namespace OpenWidget
 
             Action<string, string[], List<Border>, Func<string>, Action<string>> buildTodoColorRow = (lbl, todoPaletteHexes, swList, getHex, setHex) =>
             {
-                todoCompStack.Children.Add(new TextBlock { Text = lbl, Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 3, 0, 4) });
+                todoCompStack.Children.Add(Program.BindRes(new TextBlock { Text = lbl, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 3, 0, 4) }, TextBlock.ForegroundProperty, "AppTextPrimary"));
                 Grid crow = new Grid { Margin = new Thickness(0, 0, 0, 5) };
                 crow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 crow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -9738,26 +10986,38 @@ namespace OpenWidget
                 Grid.SetColumn(ug, 0);
                 crow.Children.Add(ug);
 
-                Button btnPick = CreateStyledIconButton("#2A221E", "#4A3C34", L("Özel renk seç", "Pick custom color"));
+                Button btnPick = CreateStyledIconButton("Transparent", "Transparent", L("Özel renk seç", "Pick custom color"));
+                Program.BindRes(btnPick, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(btnPick, Button.BorderBrushProperty, "SetBtnBorder");
                 btnPick.Margin = new Thickness(8, 0, 0, 0);
                 btnPick.Padding = new Thickness(8, 3, 8, 3);
-                btnPick.Content = new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), Foreground = HexBrush("#FAF6F2"), FontSize = 10 };
+                btnPick.Content = Program.BindRes(new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), FontSize = 10 }, TextBlock.ForegroundProperty, "AppTextPrimary");
                 btnPick.Click += (s, e) =>
                 {
-                    Color cur = ParseColor(getHex());
-                    using (var dlg = new System.Windows.Forms.ColorDialog())
-                    {
-                        dlg.FullOpen = true;
-                        dlg.AnyColor = true;
-                        dlg.Color = System.Drawing.Color.FromArgb(cur.R, cur.G, cur.B);
-                        if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                    string prevHex = getHex();
+                    Program.ShowCustomColorPicker(
+                        settingsWindow,
+                        IsEn,
+                        lbl,
+                        prevHex,
+                        (hex) =>
                         {
-                            string hex = string.Format("#{0:X2}{1:X2}{2:X2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
                             setHex(hex);
                             foreach (Border b in swList) b.BorderThickness = new Thickness(0.6);
                             applyTodoColorChange();
-                        }
-                    }
+                        },
+                        (liveHex) =>
+                        {
+                            setHex(liveHex);
+                            RebuildTodoWidgetList();
+                            if (refreshTodoEditorAction != null) refreshTodoEditorAction();
+                        },
+                        () =>
+                        {
+                            setHex(prevHex);
+                            applyTodoColorChange();
+                        },
+                        ShowToast);
                 };
                 Grid.SetColumn(btnPick, 1);
                 crow.Children.Add(btnPick);
@@ -9787,60 +11047,56 @@ namespace OpenWidget
             Border taskbarDevCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush(showTaskbarDevices ? "#2C221C" : "#221C18"),
-                BorderBrush = HexBrush(showTaskbarDevices ? accentColorHex : "#3B302A"),
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(taskbarDevCard, Border.BackgroundProperty, showTaskbarDevices ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(taskbarDevCard, Border.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetCardBorder");
             Grid tbDevTop = new Grid();
             tbDevTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tbDevTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel tbDevInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-            tbDevInfo.Children.Add(new TextBlock
+            tbDevInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("🔋 Görev Çubuğu Cihaz Şarjları", "🔋 Taskbar Device Batteries"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
-            });
-            tbDevInfo.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            tbDevInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Tespit edilen kablosuz kulaklık, fare, klavye ve kumanda şarj yüzdelerini görev çubuğunda gösterir", "Displays active wireless headset, mouse, keyboard & gamepad battery levels on your taskbar"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(tbDevInfo, 0);
             tbDevTop.Children.Add(tbDevInfo);
 
-            Button btnToggleTbDev = CreateStyledIconButton(
-                showTaskbarDevices ? "#38281E" : "#1D1815",
-                showTaskbarDevices ? accentColorHex : "#3E322B",
-                L("Görev çubuğunda cihaz şarj yüzdelerini aç veya kapat", "Enable or disable taskbar wireless device battery overlay"));
+            Button btnToggleTbDev = CreateStyledIconButton("Transparent", "Transparent", L("Görev çubuğunda cihaz şarj yüzdelerini aç veya kapat", "Enable or disable taskbar wireless device battery overlay"));
+            Program.BindRes(btnToggleTbDev, Button.BackgroundProperty, showTaskbarDevices ? "SetActiveBtnBg" : "SetBtnBg");
+            Program.BindRes(btnToggleTbDev, Button.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetBtnBorder");
             btnToggleTbDev.Padding = new Thickness(11, 5, 11, 5);
             btnToggleTbDev.MinWidth = 72;
             btnToggleTbDev.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleTbDev = new TextBlock
+            TextBlock txtToggleTbDev = Program.BindRes(new TextBlock
             {
                 Text = showTaskbarDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                Foreground = HexBrush(showTaskbarDevices ? "#FAF6F2" : "#8E7F74"),
                 FontSize = 11,
                 FontWeight = FontWeights.Bold
-            };
+            }, TextBlock.ForegroundProperty, showTaskbarDevices ? "AppTextPrimary" : "AppTextDim");
             btnToggleTbDev.Content = txtToggleTbDev;
             btnToggleTbDev.Click += (s, e) =>
             {
                 SetTaskbarDevicesVisible(!showTaskbarDevices);
-                taskbarDevCard.Background = HexBrush(showTaskbarDevices ? "#2C221C" : "#221C18");
-                taskbarDevCard.BorderBrush = HexBrush(showTaskbarDevices ? accentColorHex : "#3B302A");
-                btnToggleTbDev.Background = HexBrush(showTaskbarDevices ? "#38281E" : "#1D1815");
-                btnToggleTbDev.BorderBrush = HexBrush(showTaskbarDevices ? accentColorHex : "#3E322B");
+                Program.BindRes(taskbarDevCard, Border.BackgroundProperty, showTaskbarDevices ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(taskbarDevCard, Border.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleTbDev, Button.BackgroundProperty, showTaskbarDevices ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnToggleTbDev, Button.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetBtnBorder");
                 txtToggleTbDev.Text = showTaskbarDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                txtToggleTbDev.Foreground = HexBrush(showTaskbarDevices ? "#FAF6F2" : "#8E7F74");
+                Program.BindRes(txtToggleTbDev, TextBlock.ForegroundProperty, showTaskbarDevices ? "AppTextPrimary" : "AppTextDim");
             };
             Grid.SetColumn(btnToggleTbDev, 1);
             tbDevTop.Children.Add(btnToggleTbDev);
@@ -9851,62 +11107,58 @@ namespace OpenWidget
             Border lowBatCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush(notifyLowBattery ? "#2C221C" : "#221C18"),
-                BorderBrush = HexBrush(notifyLowBattery ? accentColorHex : "#3B302A"),
                 BorderThickness = new Thickness(1.2),
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(lowBatCard, Border.BackgroundProperty, notifyLowBattery ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(lowBatCard, Border.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetCardBorder");
             Grid lowBatTop = new Grid();
             lowBatTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             lowBatTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel lowBatInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
-            lowBatInfo.Children.Add(new TextBlock
+            lowBatInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("🪫 Düşük Pil Bildirimi (%10)", "🪫 Low Battery Alert (10%)"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
-            });
-            lowBatInfo.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            lowBatInfo.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Kablosuz cihazların şarjı %10 veya altına düştüğünde Windows bildirimi gönderir", "Sends a Windows notification when any wireless device battery drops to 10% or below"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(lowBatInfo, 0);
             lowBatTop.Children.Add(lowBatInfo);
 
-            Button btnToggleLowBat = CreateStyledIconButton(
-                notifyLowBattery ? "#38281E" : "#1D1815",
-                notifyLowBattery ? accentColorHex : "#3E322B",
-                L("Düşük pil bildirimini aç veya kapat", "Enable or disable low battery notifications"));
+            Button btnToggleLowBat = CreateStyledIconButton("Transparent", "Transparent", L("Düşük pil bildirimini aç veya kapat", "Enable or disable low battery notifications"));
+            Program.BindRes(btnToggleLowBat, Button.BackgroundProperty, notifyLowBattery ? "SetActiveBtnBg" : "SetBtnBg");
+            Program.BindRes(btnToggleLowBat, Button.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetBtnBorder");
             btnToggleLowBat.Padding = new Thickness(11, 5, 11, 5);
             btnToggleLowBat.MinWidth = 72;
             btnToggleLowBat.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleLowBat = new TextBlock
+            TextBlock txtToggleLowBat = Program.BindRes(new TextBlock
             {
                 Text = notifyLowBattery ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                Foreground = HexBrush(notifyLowBattery ? "#FAF6F2" : "#8E7F74"),
                 FontSize = 11,
                 FontWeight = FontWeights.Bold
-            };
+            }, TextBlock.ForegroundProperty, notifyLowBattery ? "AppTextPrimary" : "AppTextDim");
             btnToggleLowBat.Content = txtToggleLowBat;
             btnToggleLowBat.Click += (s, e) =>
             {
                 notifyLowBattery = !notifyLowBattery;
                 if (!notifyLowBattery) lowBatteryNotifiedKeys.Clear();
                 SaveSettings();
-                lowBatCard.Background = HexBrush(notifyLowBattery ? "#2C221C" : "#221C18");
-                lowBatCard.BorderBrush = HexBrush(notifyLowBattery ? accentColorHex : "#3B302A");
-                btnToggleLowBat.Background = HexBrush(notifyLowBattery ? "#38281E" : "#1D1815");
-                btnToggleLowBat.BorderBrush = HexBrush(notifyLowBattery ? accentColorHex : "#3E322B");
+                Program.BindRes(lowBatCard, Border.BackgroundProperty, notifyLowBattery ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(lowBatCard, Border.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleLowBat, Button.BackgroundProperty, notifyLowBattery ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnToggleLowBat, Button.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetBtnBorder");
                 txtToggleLowBat.Text = notifyLowBattery ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                txtToggleLowBat.Foreground = HexBrush(notifyLowBattery ? "#FAF6F2" : "#8E7F74");
+                Program.BindRes(txtToggleLowBat, TextBlock.ForegroundProperty, notifyLowBattery ? "AppTextPrimary" : "AppTextDim");
             };
             Grid.SetColumn(btnToggleLowBat, 1);
             lowBatTop.Children.Add(btnToggleLowBat);
@@ -9936,14 +11188,14 @@ namespace OpenWidget
                     Border rowBorder = new Border
                     {
                         CornerRadius = new CornerRadius(8),
-                        Background = HexBrush(isDraggingThis ? "#3A2B21" : (enabled ? "#1E1916" : "#181412")),
-                        BorderBrush = HexBrush(isDraggingThis ? accentColorHex : (enabled ? "#4A3C34" : "#2E2520")),
                         BorderThickness = new Thickness(isDraggingThis ? 1.5 : 1),
                         Padding = new Thickness(10, 6, 8, 6),
                         Margin = new Thickness(0, 0, 0, 5),
                         Cursor = Cursors.SizeNS,
                         ToolTip = L("Sıralamayı değiştirmek için basılı tutup yukarı/aşağı sürükleyin", "Hold and drag up/down to reorder module")
                     };
+                    Program.BindRes(rowBorder, Border.BackgroundProperty, isDraggingThis ? "SetActiveCardBg" : (enabled ? "SetInputBg" : "SetShellBg"));
+                    Program.BindRes(rowBorder, Border.BorderBrushProperty, isDraggingThis ? "SetAccentBorder" : (enabled ? "SetCardBorder" : "SetShellBorder"));
 
                     Grid rg = new Grid();
                     rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -9952,36 +11204,36 @@ namespace OpenWidget
                     rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                    TextBlock grip = new TextBlock
+                    TextBlock grip = Program.BindRes(new TextBlock
                     {
                         Text = "⠿",
-                        Foreground = HexBrush(isDraggingThis ? accentColorHex : "#8E7F74"),
                         FontSize = 13.5,
                         Margin = new Thickness(0, 0, 8, 0),
                         VerticalAlignment = VerticalAlignment.Center
-                    };
+                    }, TextBlock.ForegroundProperty, isDraggingThis ? "AppAccentFg" : "AppTextDim");
                     Grid.SetColumn(grip, 0);
                     rg.Children.Add(grip);
 
-                    TextBlock title = new TextBlock
+                    TextBlock title = Program.BindRes(new TextBlock
                     {
                         Text = (idx + 1) + ". " + GetSectionDisplayName(key),
-                        Foreground = HexBrush(enabled ? "#FAF6F2" : "#7E7067"),
                         FontSize = 11.5,
                         FontWeight = FontWeights.SemiBold,
                         VerticalAlignment = VerticalAlignment.Center,
                         TextTrimming = TextTrimming.CharacterEllipsis,
                         Margin = new Thickness(0, 0, 8, 0)
-                    };
+                    }, TextBlock.ForegroundProperty, enabled ? "AppTextPrimary" : "AppTextDim");
                     Grid.SetColumn(title, 1);
                     rg.Children.Add(title);
 
-                    Button btnUp = CreateStyledIconButton("#26201C", "#3E322B", L("Yukarı Taşı", "Move Up"));
+                    Button btnUp = CreateStyledIconButton("Transparent", "Transparent", L("Yukarı Taşı", "Move Up"));
+                    Program.BindRes(btnUp, Button.BackgroundProperty, "SetBtnBg");
+                    Program.BindRes(btnUp, Button.BorderBrushProperty, "SetBtnBorder");
                     btnUp.Padding = new Thickness(6, 3, 6, 3);
                     btnUp.Margin = new Thickness(0, 0, 3, 0);
                     btnUp.IsEnabled = (idx > 0);
                     btnUp.Opacity = (idx > 0) ? 1.0 : 0.35;
-                    btnUp.Content = new TextBlock { Text = "▲", Foreground = HexBrush("#C7B9AE"), FontSize = 9.5 };
+                    btnUp.Content = Program.BindRes(new TextBlock { Text = "▲", FontSize = 9.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
                     btnUp.Click += (s, e) =>
                     {
                         if (idx > 0)
@@ -9998,12 +11250,14 @@ namespace OpenWidget
                     Grid.SetColumn(btnUp, 2);
                     rg.Children.Add(btnUp);
 
-                    Button btnDown = CreateStyledIconButton("#26201C", "#3E322B", L("Aşağı Taşı", "Move Down"));
+                    Button btnDown = CreateStyledIconButton("Transparent", "Transparent", L("Aşağı Taşı", "Move Down"));
+                    Program.BindRes(btnDown, Button.BackgroundProperty, "SetBtnBg");
+                    Program.BindRes(btnDown, Button.BorderBrushProperty, "SetBtnBorder");
                     btnDown.Padding = new Thickness(6, 3, 6, 3);
                     btnDown.Margin = new Thickness(0, 0, 6, 0);
                     btnDown.IsEnabled = (idx < sectionOrder.Count - 1);
                     btnDown.Opacity = (idx < sectionOrder.Count - 1) ? 1.0 : 0.35;
-                    btnDown.Content = new TextBlock { Text = "▼", Foreground = HexBrush("#C7B9AE"), FontSize = 9.5 };
+                    btnDown.Content = Program.BindRes(new TextBlock { Text = "▼", FontSize = 9.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
                     btnDown.Click += (s, e) =>
                     {
                         if (idx < sectionOrder.Count - 1)
@@ -10020,19 +11274,17 @@ namespace OpenWidget
                     Grid.SetColumn(btnDown, 3);
                     rg.Children.Add(btnDown);
 
-                    Button btnToggle = CreateStyledIconButton(
-                        enabled ? "#38281E" : "#1D1815",
-                        enabled ? accentColorHex : "#3E322B",
-                        L("Bu modülü göster veya gizle", "Show or hide this module"));
+                    Button btnToggle = CreateStyledIconButton("Transparent", "Transparent", L("Bu modülü göster veya gizle", "Show or hide this module"));
+                    Program.BindRes(btnToggle, Button.BackgroundProperty, enabled ? "SetActiveBtnBg" : "SetBtnBg");
+                    Program.BindRes(btnToggle, Button.BorderBrushProperty, enabled ? "SetAccentBorder" : "SetBtnBorder");
                     btnToggle.Padding = new Thickness(9, 3, 9, 3);
                     btnToggle.MinWidth = 60;
-                    btnToggle.Content = new TextBlock
+                    btnToggle.Content = Program.BindRes(new TextBlock
                     {
                         Text = enabled ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                        Foreground = HexBrush(enabled ? "#FAF6F2" : "#8E7F74"),
                         FontSize = 10.5,
                         FontWeight = FontWeights.SemiBold
-                    };
+                    }, TextBlock.ForegroundProperty, enabled ? "AppTextPrimary" : "AppTextDim");
                     btnToggle.Click += (s, e) =>
                     {
                         bool nextState = !IsSectionEnabled(key);
@@ -10127,7 +11379,9 @@ namespace OpenWidget
                     string tk = tKeys[idx];
                     bool on = tStates[idx];
 
-                    Button bSub = CreateStretchSettingsButton(on ? "#38281E" : "#1D1815", on ? accentColorHex : "#3A2F29", tLabels[idx]);
+                    Button bSub = CreateStretchSettingsButton("Transparent", "Transparent", tLabels[idx]);
+                    Program.BindRes(bSub, Button.BackgroundProperty, on ? "SetActiveBtnBg" : "SetBtnBg");
+                    Program.BindRes(bSub, Button.BorderBrushProperty, on ? "SetAccentBorder" : "SetBtnBorder");
                     bSub.Margin = new Thickness(idx % 2 == 0 ? 0 : 3, 0, idx % 2 == 0 ? 3 : 0, 6);
                     bSub.Padding = new Thickness(9, 6, 9, 6);
 
@@ -10135,27 +11389,25 @@ namespace OpenWidget
                     bg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     bg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                    TextBlock lbl = new TextBlock
+                    TextBlock lbl = Program.BindRes(new TextBlock
                     {
                         Text = tLabels[idx],
-                        Foreground = HexBrush(on ? "#FAF6F2" : "#8E7F74"),
                         FontSize = 11,
                         FontWeight = FontWeights.SemiBold,
                         VerticalAlignment = VerticalAlignment.Center,
                         TextTrimming = TextTrimming.CharacterEllipsis,
                         Margin = new Thickness(0, 0, 8, 0)
-                    };
+                    }, TextBlock.ForegroundProperty, on ? "AppTextPrimary" : "AppTextDim");
                     Grid.SetColumn(lbl, 0);
                     bg.Children.Add(lbl);
 
-                    TextBlock stateBadge = new TextBlock
+                    TextBlock stateBadge = Program.BindRes(new TextBlock
                     {
                         Text = on ? "✓" : "✕",
-                        Foreground = HexBrush(on ? accentColorHex : "#6E5E55"),
                         FontSize = 11,
                         FontWeight = FontWeights.Bold,
                         VerticalAlignment = VerticalAlignment.Center
-                    };
+                    }, TextBlock.ForegroundProperty, on ? "AppAccentFg" : "AppTextDim");
                     Grid.SetColumn(stateBadge, 1);
                     bg.Children.Add(stateBadge);
 
@@ -10180,10 +11432,12 @@ namespace OpenWidget
             rebuildTeleSubGrid();
             teleSubStack.Children.Add(teleSubGrid);
 
-            Button btnFitLayout = CreateStyledIconButton("#2E241E", "#4A3C34", L("Widget boyunu seçili modüllere göre otomatik sığdır", "Auto-fit widget height to active modules"));
+            Button btnFitLayout = CreateStyledIconButton("Transparent", "Transparent", L("Widget boyunu seçili modüllere göre otomatik sığdır", "Auto-fit widget height to active modules"));
+            Program.BindRes(btnFitLayout, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnFitLayout, Button.BorderBrushProperty, "SetBtnBorder");
             btnFitLayout.Margin = new Thickness(0, 4, 0, 0);
             btnFitLayout.Padding = new Thickness(10, 7, 10, 7);
-            btnFitLayout.Content = new TextBlock { Text = L("📐 Widget Yüksekliğini Modüllere Göre Sığdır", "📐 Auto-Fit Height to Selected Modules"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Medium };
+            btnFitLayout.Content = Program.BindRes(new TextBlock { Text = L("📐 Widget Yüksekliğini Modüllere Göre Sığdır", "📐 Auto-Fit Height to Selected Modules"), FontSize = 11.5, FontWeight = FontWeights.Medium }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnFitLayout.Click += (s, e) =>
             {
                 FitHeightToContentIfCompact();
@@ -10213,17 +11467,16 @@ namespace OpenWidget
             double svWidth = 330;
             double svHeight = 96;
 
-            Border svBorder = new Border
+            Border svBorder = Program.BindRes(new Border
             {
                 Width = svWidth,
                 Height = svHeight,
                 CornerRadius = new CornerRadius(8),
-                BorderBrush = HexBrush("#4A3C34"),
                 BorderThickness = new Thickness(1),
                 ClipToBounds = true,
                 Cursor = Cursors.Cross,
                 Margin = new Thickness(0, 0, 0, 8)
-            };
+            }, Border.BorderBrushProperty, "SetCardBorder");
 
             Grid svGrid = new Grid();
             Border hueBaseLayer = new Border { Background = new SolidColorBrush(HsvToRgb(currentH, 1.0, 1.0)) };
@@ -10256,16 +11509,15 @@ namespace OpenWidget
             svGrid.Children.Add(svCanvas);
             svBorder.Child = svGrid;
 
-            Border hueBarBorder = new Border
+            Border hueBarBorder = Program.BindRes(new Border
             {
                 Width = svWidth,
                 Height = 16,
                 CornerRadius = new CornerRadius(8),
-                BorderBrush = HexBrush("#4A3C34"),
                 BorderThickness = new Thickness(1),
                 ClipToBounds = true,
                 Cursor = Cursors.Hand
-            };
+            }, Border.BorderBrushProperty, "SetCardBorder");
 
             LinearGradientBrush rainbow = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 0) };
             rainbow.GradientStops.Add(new GradientStop(Color.FromRgb(255, 0, 0), 0.00));
@@ -10412,18 +11664,17 @@ namespace OpenWidget
         private void UpdateMonitorLinkButtonUi()
         {
             if (btnMonitorLink == null) return;
-            btnMonitorLink.Background = HexBrush(monitorLinkSync ? "#3A2B21" : "#221C19");
-            btnMonitorLink.BorderBrush = HexBrush(monitorLinkSync ? accentColorHex : "#3A2E28");
+            Program.BindRes(btnMonitorLink, Button.BackgroundProperty, monitorLinkSync ? "SetActiveBtnBg" : "AppSubBtnBg");
+            Program.BindRes(btnMonitorLink, Button.BorderBrushProperty, monitorLinkSync ? "SetAccentBorder" : "AppSubBtnBorder");
             btnMonitorLink.ToolTip = monitorLinkSync
                 ? L("Senkronize Mod Açık: Slider tüm monitörleri birlikte değiştirir (Ayırmak için tıkla)", "Sync Mode Active: Slider adjusts all monitors together (Click to separate)")
                 : L("Ayrı Mod: Her monitör bağımsız kontrol edilir (Birleştirmek için tıkla)", "Separate Mode: Each monitor is controlled independently (Click to sync)");
-            btnMonitorLink.Content = new TextBlock
+            btnMonitorLink.Content = Program.BindRes(new TextBlock
             {
                 Text = monitorLinkSync ? L("🔗 Birlikte", "🔗 Linked") : L("⛓ Ayrı", "⛓ Separate"),
-                Foreground = HexBrush(monitorLinkSync ? accentColorHex : "#B8A99E"),
                 FontSize = 10,
                 FontWeight = FontWeights.SemiBold
-            };
+            }, TextBlock.ForegroundProperty, monitorLinkSync ? "AppAccentFg" : "AppTextMuted");
         }
 
         private void AttachMonitorSliderWheel(Slider sl, int monitorIndex)
@@ -10937,14 +12188,13 @@ namespace OpenWidget
                     nameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     nameGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-                    TextBlock tIcon = new TextBlock { Text = "🖥", Foreground = HexBrush("#B8A99E"), FontSize = 11, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
+                    TextBlock tIcon = Program.BindRes(new TextBlock { Text = "🖥", FontSize = 11, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted");
                     Grid.SetColumn(tIcon, 0);
                     nameGrid.Children.Add(tIcon);
 
-                    TextBlock tName = new TextBlock
+                    TextBlock tName = Program.BindRes(new TextBlock
                     {
                         Text = slot.Name + (slot.UseWindowsSdrWhiteLevel ? " (HDR)" : ""),
-                        Foreground = HexBrush("#F5EFEA"),
                         FontSize = 11.5,
                         FontWeight = FontWeights.SemiBold,
                         VerticalAlignment = VerticalAlignment.Center,
@@ -10955,7 +12205,7 @@ namespace OpenWidget
                             : (slot.UseWmiBrightness
                                 ? (slot.Name + L(" • Dahili Panel (WMI Parlaklık)", " • Built-in Display (WMI Brightness)"))
                                 : (slot.Name + L(" • Donanımsal DDC/CI Parlaklık", " • Hardware DDC/CI Brightness")))
-                    };
+                    }, TextBlock.ForegroundProperty, "AppTextPrimary");
                     Grid.SetColumn(tName, 1);
                     nameGrid.Children.Add(tName);
                     txtMonitorNames.Add(tName);
@@ -12113,18 +13363,17 @@ namespace OpenWidget
                 Border emptyCard = new Border
                 {
                     CornerRadius = new CornerRadius(8),
-                    Background = HexBrush("#5526201D"),
-                    BorderBrush = HexBrush("#3D322C"),
                     BorderThickness = new Thickness(1),
                     Padding = new Thickness(10, 8, 10, 8)
                 };
-                emptyCard.Child = new TextBlock
+                Program.BindRes(emptyCard, Border.BackgroundProperty, "SetCardBg");
+                Program.BindRes(emptyCard, Border.BorderBrushProperty, "SetCardBorder");
+                emptyCard.Child = Program.BindRes(new TextBlock
                 {
                     Text = L("Henüz kopyalanan metin yok...", "No copied text yet..."),
-                    Foreground = HexBrush("#8C7A6B"),
                     FontSize = 11.5,
                     HorizontalAlignment = HorizontalAlignment.Center
-                };
+                }, TextBlock.ForegroundProperty, "AppTextDim");
                 panelClipItems.Children.Add(emptyCard);
                 return;
             }
@@ -12137,8 +13386,6 @@ namespace OpenWidget
                 Border itemBorder = new Border
                 {
                     CornerRadius = new CornerRadius(8),
-                    Background = HexBrush("#7728211E"),
-                    BorderBrush = HexBrush("#453831"),
                     BorderThickness = new Thickness(1),
                     Padding = new Thickness(10, 7, 10, 7),
                     Margin = new Thickness(0, 0, 0, 5),
@@ -12146,39 +13393,39 @@ namespace OpenWidget
                     Tag = "Interactive",
                     ToolTip = L("Tekrar kopyalamak için tıklayın:\n", "Click to copy again:\n") + (copyText.Length > 200 ? copyText.Substring(0, 200) + "..." : copyText)
                 };
+                Program.BindRes(itemBorder, Border.BackgroundProperty, "SetCardBg");
+                Program.BindRes(itemBorder, Border.BorderBrushProperty, "SetCardBorder");
 
                 Grid row = new Grid();
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                row.Children.Add(new TextBlock { Text = "📄", Foreground = HexBrush("#B8A99E"), FontSize = 11, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center });
+                row.Children.Add(Program.BindRes(new TextBlock { Text = "📄", FontSize = 11, Margin = new Thickness(0, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextMuted"));
 
-                TextBlock txtContent = new TextBlock
+                TextBlock txtContent = Program.BindRes(new TextBlock
                 {
                     Text = singleLine,
-                    Foreground = HexBrush("#FAF6F2"),
                     FontSize = 11.5,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(0, 0, 8, 0)
-                };
+                }, TextBlock.ForegroundProperty, "AppTextPrimary");
                 Grid.SetColumn(txtContent, 1);
                 row.Children.Add(txtContent);
 
-                TextBlock txtTime = new TextBlock
+                TextBlock txtTime = Program.BindRes(new TextBlock
                 {
                     Text = item.Time,
-                    Foreground = HexBrush("#9E8C7E"),
                     FontSize = 10.5,
                     VerticalAlignment = VerticalAlignment.Center
-                };
+                }, TextBlock.ForegroundProperty, "AppTextMuted");
                 Grid.SetColumn(txtTime, 2);
                 row.Children.Add(txtTime);
 
                 itemBorder.Child = row;
-                itemBorder.MouseEnter += (s, e) => itemBorder.Background = HexBrush("#AA382D27");
-                itemBorder.MouseLeave += (s, e) => itemBorder.Background = HexBrush("#7728211E");
+                itemBorder.MouseEnter += (s, e) => itemBorder.Background = Program.GetAppBrush("SetActiveCardBg", "#AA32323A");
+                itemBorder.MouseLeave += (s, e) => Program.BindRes(itemBorder, Border.BackgroundProperty, "SetCardBg");
                 itemBorder.MouseLeftButtonDown += (s, e) =>
                 {
                     try
@@ -12412,33 +13659,30 @@ namespace OpenWidget
             dateTopRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel dateLeftStack = new StackPanel();
-            txtCalDayOfWeekHeader = new TextBlock
+            txtCalDayOfWeekHeader = Program.BindRes(new TextBlock
             {
                 Text = L("BUGÜN", "TODAY"),
                 FontSize = 10.5,
-                FontWeight = FontWeights.Bold,
-                Foreground = HexBrush(accentColorHex)
-            };
+                FontWeight = FontWeights.Bold
+            }, TextBlock.ForegroundProperty, "AppAccentFg");
             dateLeftStack.Children.Add(txtCalDayOfWeekHeader);
 
             StackPanel bigNumRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
-            txtCalBigDayNum = new TextBlock
+            txtCalBigDayNum = Program.BindRes(new TextBlock
             {
                 Text = DateTime.Now.Day.ToString(),
                 FontSize = 27,
                 FontWeight = FontWeights.Bold,
-                Foreground = HexBrush("#FAF6F2"),
                 Margin = new Thickness(0, -3, 7, -2)
-            };
-            txtCalMonthYearLabel = new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtCalMonthYearLabel = Program.BindRes(new TextBlock
             {
                 Text = "",
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
-                Foreground = HexBrush("#B8A99E"),
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, 0, 3)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             bigNumRow.Children.Add(txtCalBigDayNum);
             bigNumRow.Children.Add(txtCalMonthYearLabel);
             dateLeftStack.Children.Add(bigNumRow);
@@ -12446,19 +13690,23 @@ namespace OpenWidget
             dateTopRow.Children.Add(dateLeftStack);
 
             StackPanel monthNavBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
-            Button btnPrevMonth = CreateStyledIconButton("#26201D", "Transparent", L("Önceki Ay", "Previous Month"));
+            Button btnPrevMonth = CreateStyledIconButton("Transparent", "Transparent", L("Önceki Ay", "Previous Month"));
+            Program.BindRes(btnPrevMonth, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnPrevMonth, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnPrevMonth.Width = 20; btnPrevMonth.Height = 20;
-            btnPrevMonth.Content = new TextBlock { Text = "‹", Foreground = HexBrush("#C7B9AE"), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnPrevMonth.Content = Program.BindRes(new TextBlock { Text = "‹", FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnPrevMonth.Click += (s, e) =>
             {
                 calDisplayedMonth = calDisplayedMonth.AddMonths(-1);
                 RefreshCalendarWidgetUi();
             };
 
-            Button btnGoToday = CreateStyledIconButton("#26201D", "Transparent", L("Bugüne Dön", "Jump to Today"));
+            Button btnGoToday = CreateStyledIconButton("Transparent", "Transparent", L("Bugüne Dön", "Jump to Today"));
+            Program.BindRes(btnGoToday, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnGoToday, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnGoToday.Width = 20; btnGoToday.Height = 20;
             btnGoToday.Margin = new Thickness(2, 0, 2, 0);
-            btnGoToday.Content = new TextBlock { Text = "•", Foreground = HexBrush(accentColorHex), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnGoToday.Content = Program.BindRes(new TextBlock { Text = "•", FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) }, TextBlock.ForegroundProperty, "AppAccentFg");
             btnGoToday.Click += (s, e) =>
             {
                 calSelectedDate = DateTime.Today;
@@ -12466,9 +13714,11 @@ namespace OpenWidget
                 RefreshCalendarWidgetUi();
             };
 
-            Button btnNextMonth = CreateStyledIconButton("#26201D", "Transparent", L("Sonraki Ay", "Next Month"));
+            Button btnNextMonth = CreateStyledIconButton("Transparent", "Transparent", L("Sonraki Ay", "Next Month"));
+            Program.BindRes(btnNextMonth, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnNextMonth, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnNextMonth.Width = 20; btnNextMonth.Height = 20;
-            btnNextMonth.Content = new TextBlock { Text = "›", Foreground = HexBrush("#C7B9AE"), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnNextMonth.Content = Program.BindRes(new TextBlock { Text = "›", FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnNextMonth.Click += (s, e) =>
             {
                 calDisplayedMonth = calDisplayedMonth.AddMonths(1);
@@ -12489,14 +13739,13 @@ namespace OpenWidget
                 : new string[] { "P", "S", "Ç", "P", "C", "C", "P" };
             for (int i = 0; i < 7; i++)
             {
-                weekDayHdr.Children.Add(new TextBlock
+                weekDayHdr.Children.Add(Program.BindRes(new TextBlock
                 {
                     Text = shortDays[i],
-                    Foreground = HexBrush(i >= 5 ? "#8C7A6B" : "#A8988C"),
                     FontSize = 9.5,
                     FontWeight = FontWeights.Bold,
                     HorizontalAlignment = HorizontalAlignment.Center
-                });
+                }, TextBlock.ForegroundProperty, i >= 5 ? "AppTextDim" : "AppTextMuted"));
             }
             Grid.SetRow(weekDayHdr, 1);
             leftPane.Children.Add(weekDayHdr);
@@ -12513,14 +13762,13 @@ namespace OpenWidget
             Grid.SetColumn(leftPane, 0);
             twoPaneGrid.Children.Add(leftPane);
 
-            Border vDivider = new Border
+            calVerticalDivider = Program.BindRes(new Border
             {
                 Width = 1,
-                Background = HexBrush("#3B302A"),
                 Margin = new Thickness(6, 2, 6, 2)
-            };
-            Grid.SetColumn(vDivider, 1);
-            twoPaneGrid.Children.Add(vDivider);
+            }, Border.BackgroundProperty, "AppDividerBg");
+            Grid.SetColumn(calVerticalDivider, 1);
+            twoPaneGrid.Children.Add(calVerticalDivider);
 
             // RIGHT PANE
             Grid rightPane = new Grid();
@@ -12532,24 +13780,25 @@ namespace OpenWidget
             rightHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             rightHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            txtCalRightScheduleTitle = new TextBlock
+            txtCalRightScheduleTitle = Program.BindRes(new TextBlock
             {
                 Text = L("BUGÜN • ETKİNLİKLER", "TODAY • SCHEDULE"),
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 10.5,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
             Grid.SetColumn(txtCalRightScheduleTitle, 0);
             rightHeader.Children.Add(txtCalRightScheduleTitle);
 
             StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
-            Button btnQuickAdd = CreateStyledIconButton("#26201D", "Transparent", L("Hızlı Etkinlik / Hatırlatıcı Ekle", "Quick Add Event / Reminder"));
+            Button btnQuickAdd = CreateStyledIconButton("Transparent", "Transparent", L("Hızlı Etkinlik / Hatırlatıcı Ekle", "Quick Add Event / Reminder"));
+            Program.BindRes(btnQuickAdd, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnQuickAdd, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnQuickAdd.Width = 22; btnQuickAdd.Height = 22;
             btnQuickAdd.Margin = new Thickness(0, 0, 3, 0);
-            btnQuickAdd.Content = new TextBlock { Text = "+", Foreground = HexBrush(accentColorHex), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnQuickAdd.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) }, TextBlock.ForegroundProperty, "AppAccentFg");
             btnQuickAdd.Click += (s, e) =>
             {
                 calQuickAddPanel.Visibility = (calQuickAddPanel.Visibility == Visibility.Visible) ? Visibility.Collapsed : Visibility.Visible;
@@ -12557,34 +13806,40 @@ namespace OpenWidget
             };
             rightBtns.Children.Add(btnQuickAdd);
 
-            Button btnCalTodoAdd = CreateStyledIconButton("#26201D", "Transparent", L("Yapılacak Görev Ekle / To-Do List", "Add To-Do Task / Open To-Do List"));
+            Button btnCalTodoAdd = CreateStyledIconButton("Transparent", "Transparent", L("Yapılacak Görev Ekle / To-Do List", "Add To-Do Task / Open To-Do List"));
+            Program.BindRes(btnCalTodoAdd, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnCalTodoAdd, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnCalTodoAdd.Width = 22; btnCalTodoAdd.Height = 22;
             btnCalTodoAdd.Margin = new Thickness(0, 0, 3, 0);
-            btnCalTodoAdd.Content = new TextBlock { Text = "✓", Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, -1, 0, 0) };
+            btnCalTodoAdd.Content = Program.BindRes(new TextBlock { Text = "✓", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, -1, 0, 0) }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnCalTodoAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
             rightBtns.Children.Add(btnCalTodoAdd);
 
-            Button btnSyncCal = CreateStyledIconButton("#26201D", "Transparent", L("Takvimi Şimdi Senkronize Et", "Sync Calendar Now"));
+            Button btnSyncCal = CreateStyledIconButton("Transparent", "Transparent", L("Takvimi Şimdi Senkronize Et", "Sync Calendar Now"));
+            Program.BindRes(btnSyncCal, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnSyncCal, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnSyncCal.Width = 22; btnSyncCal.Height = 22;
             btnSyncCal.Margin = new Thickness(0, 0, 3, 0);
-            btnSyncCal.Content = new TextBlock { Text = "↻", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, FontWeight = FontWeights.Bold };
+            btnSyncCal.Content = Program.BindRes(new TextBlock { Text = "↻", FontSize = 11.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnSyncCal.Click += (s, e) =>
             {
                 Task.Run(() => LoadAndSyncCalendarEventsAsync(true));
             };
             rightBtns.Children.Add(btnSyncCal);
 
-            Button btnOpenGCalWeb = CreateStyledIconButton("#26201D", "Transparent", L("Google Takvim'i Tarayıcıda Aç", "Open Google Calendar in Browser"));
+            Button btnOpenGCalWeb = CreateStyledIconButton("Transparent", "Transparent", L("Google Takvim'i Tarayıcıda Aç", "Open Google Calendar in Browser"));
+            Program.BindRes(btnOpenGCalWeb, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnOpenGCalWeb, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnOpenGCalWeb.Width = 22; btnOpenGCalWeb.Height = 22;
             btnOpenGCalWeb.Margin = new Thickness(0, 0, 3, 0);
-            btnOpenGCalWeb.Content = new TextBlock { Text = "📅", Foreground = HexBrush("#C7B9AE"), FontSize = 10.5 };
+            btnOpenGCalWeb.Content = Program.BindRes(new TextBlock { Text = "📅", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnOpenGCalWeb.Click += (s, e) =>
             {
                 try { Process.Start("https://calendar.google.com/calendar/r"); } catch { }
             };
             rightBtns.Children.Add(btnOpenGCalWeb);
 
-            btnCalLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Taşıma ve Boyutlandırma Kilidi", "Drag & Resize Lock"));
+            btnCalLockDrag = CreateStyledIconButton("Transparent", "Transparent", L("Taşıma ve Boyutlandırma Kilidi", "Drag & Resize Lock"));
             btnCalLockDrag.Width = 22; btnCalLockDrag.Height = 22;
             btnCalLockDrag.Click += (s, e) => ToggleDraggableMode();
             rightBtns.Children.Add(btnCalLockDrag);
@@ -12598,52 +13853,48 @@ namespace OpenWidget
             {
                 Visibility = Visibility.Collapsed,
                 CornerRadius = new CornerRadius(8),
-                Background = HexBrush("#261E1A"),
-                BorderBrush = HexBrush("#4A3C34"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(7, 5, 7, 5),
                 Margin = new Thickness(0, 0, 0, 6),
                 Tag = "Interactive"
             };
+            Program.BindRes(calQuickAddPanel, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(calQuickAddPanel, Border.BorderBrushProperty, "SetCardBorder");
             Grid qaGrid = new Grid();
             qaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
             qaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             qaGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            txtCalQuickTime = new TextBox
+            txtCalQuickTime = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = "14:00",
-                Background = HexBrush("#1C1613"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#3E322B"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(4, 2, 4, 2),
                 FontSize = 10.5,
                 Margin = new Thickness(0, 0, 4, 0),
                 ToolTip = L("Saat (Örn: 14:00 veya 09:30-11:00)", "Time (e.g., 14:00 or 09:30-11:00)")
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             Grid.SetColumn(txtCalQuickTime, 0);
             qaGrid.Children.Add(txtCalQuickTime);
 
-            txtCalQuickTitle = new TextBox
+            txtCalQuickTitle = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = "",
-                Background = HexBrush("#1C1613"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#3E322B"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(5, 2, 5, 2),
                 FontSize = 10.5,
                 Margin = new Thickness(0, 0, 4, 0),
                 ToolTip = L("Etkinlik başlığı yazın", "Enter event title")
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             txtCalQuickLoc = new TextBox { Text = "" };
             Grid.SetColumn(txtCalQuickTitle, 1);
             qaGrid.Children.Add(txtCalQuickTitle);
 
-            Button btnSaveQuickEvent = CreateStyledIconButton("#38281E", accentColorHex, L("Seçili güne etkinlik ekle", "Add event to selected day"));
+            Button btnSaveQuickEvent = CreateStyledIconButton("Transparent", "Transparent", L("Seçili güne etkinlik ekle", "Add event to selected day"));
+            Program.BindRes(btnSaveQuickEvent, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnSaveQuickEvent, Button.BorderBrushProperty, "SetAccentBorder");
             btnSaveQuickEvent.Padding = new Thickness(8, 2, 8, 2);
-            btnSaveQuickEvent.Content = new TextBlock { Text = L("Ekle", "Add"), Foreground = HexBrush("#FAF6F2"), FontSize = 10, FontWeight = FontWeights.Bold };
+            btnSaveQuickEvent.Content = Program.BindRes(new TextBlock { Text = L("Ekle", "Add"), FontSize = 10, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSaveQuickEvent.Click += (s, e) => AddCustomCalendarEventFromUi();
             Grid.SetColumn(btnSaveQuickEvent, 2);
             qaGrid.Children.Add(btnSaveQuickEvent);
@@ -12677,7 +13928,7 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, -8, -6),
                 Visibility = isDraggable ? Visibility.Visible : Visibility.Collapsed,
-                Child = new TextBlock { Text = "◢", FontSize = 9, Foreground = HexBrush("#8C7A6B") }
+                Child = Program.BindRes(new TextBlock { Text = "◢", FontSize = 9 }, TextBlock.ForegroundProperty, "AppAccentFg")
             };
             rootGrid.Children.Add(calResizeGrip);
 
@@ -12696,11 +13947,11 @@ namespace OpenWidget
             if (calOuterBorder == null) return;
             try
             {
-                Color accent = ParseColor(accentColorHex);
+                Color surface = GetSurfaceTintColor();
                 byte mainAlpha = (byte)Math.Round((bgOpacityPercent / 100.0) * 255.0);
-                Color darkTop = BlendColors(Color.FromRgb(22, 19, 17), accent, 0.08, mainAlpha);
-                Color darkBottom = BlendColors(Color.FromRgb(28, 24, 21), accent, 0.12, mainAlpha);
-                Color outerBorderCol = BlendColors(Color.FromRgb(56, 48, 42), accent, 0.35, 220);
+                Color darkTop = BlendColors(Color.FromRgb(18, 18, 21), surface, 0.09, mainAlpha);
+                Color darkBottom = BlendColors(Color.FromRgb(23, 23, 27), surface, 0.13, mainAlpha);
+                Color outerBorderCol = BlendColors(Color.FromRgb(46, 46, 52), surface, 0.35, 220);
 
                 LinearGradientBrush grad = new LinearGradientBrush(darkTop, darkBottom, new Point(0, 0), new Point(0, 1));
                 grad.Freeze();
@@ -12711,7 +13962,7 @@ namespace OpenWidget
                 calOuterBorder.BorderBrush = ob;
 
                 if (txtCalDayOfWeekHeader != null)
-                    txtCalDayOfWeekHeader.Foreground = HexBrush(accentColorHex);
+                    Program.BindRes(txtCalDayOfWeekHeader, TextBlock.ForegroundProperty, "AppAccentFg");
                 if (calEventsScroll != null)
                     ApplyThinDarkScrollBarStyle(calEventsScroll);
 
@@ -12742,7 +13993,6 @@ namespace OpenWidget
                 DateTime headerDate = calSelectedDate.Date;
 
                 txtCalDayOfWeekHeader.Text = dayNamesUpper[(int)headerDate.DayOfWeek];
-                txtCalDayOfWeekHeader.Foreground = HexBrush(accentColorHex);
                 txtCalBigDayNum.Text = headerDate.Day.ToString();
                 txtCalMonthYearLabel.Text = monthNames[calDisplayedMonth.Month] + " " + calDisplayedMonth.Year;
 
@@ -12768,8 +14018,8 @@ namespace OpenWidget
                         activeStateMask = (activeStateMask * 31) + st;
                     }
                 }
-                string rightSig = string.Format("{0:yyyyMMdd}|{1:yyyyMMdd}|{2}|{3}|{4}|{5}|{6}",
-                    today, calSelectedDate.Date, evVer, accentColorHex, dayEvents.Count, activeStateMask, appLanguage);
+                string rightSig = string.Format("{0:yyyyMMdd}|{1:yyyyMMdd}|{2}|{3}|{4}|{5}|{6}|{7}|{8}",
+                    today, calSelectedDate.Date, evVer, accentColorHex, surfaceTintHex ?? "", textColorHex ?? "", dayEvents.Count, activeStateMask, appLanguage);
 
                 if (autoShrinkHeight || rightSig != lastRightScheduleSignature)
                 {
@@ -12800,25 +14050,24 @@ namespace OpenWidget
                         Border emptyBox = new Border
                         {
                             CornerRadius = new CornerRadius(8),
-                            Background = HexBrush("#4426201D"),
-                            BorderBrush = HexBrush("#382E28"),
                             BorderThickness = new Thickness(1),
                             Padding = new Thickness(10, 7, 10, 7),
                             Margin = new Thickness(0, 0, 0, 6)
                         };
+                        Program.BindRes(emptyBox, Border.BackgroundProperty, "SetCardBg");
+                        Program.BindRes(emptyBox, Border.BorderBrushProperty, "SetCardBorder");
                         string emptyMsg = isViewingToday
                             ? (string.IsNullOrEmpty(calendarSecretIcalUrl)
                                 ? L("Bugün etkinlik yok. Ayarlar > Ek Widget'lar'dan iCal linki ekleyebilir veya '+' ile etkinlik oluşturabilirsiniz.",
                                     "No events today. Add a Google iCal URL in Settings > Widgets or click '+' to add one.")
                                 : L("Bugün için planlanmış etkinlik bulunmuyor.", "No events scheduled for today."))
                             : L("Bu tarihte kayıtlı etkinlik bulunmuyor.", "No events recorded for this date.");
-                        emptyBox.Child = new TextBlock
+                        emptyBox.Child = Program.BindRes(new TextBlock
                         {
                             Text = emptyMsg,
-                            Foreground = HexBrush("#9E8C7E"),
                             FontSize = 10.5,
                             TextWrapping = TextWrapping.Wrap
-                        };
+                        }, TextBlock.ForegroundProperty, "AppTextMuted");
                         calEventsListPanel.Children.Add(emptyBox);
                     }
                     else
@@ -12841,14 +14090,13 @@ namespace OpenWidget
                                     ? string.Format("{0} ({1} {2})", L("SIRADAKİ • YARIN", "UP NEXT • TOMORROW"), nextDate.Day, monthNamesUpper[nextDate.Month])
                                     : string.Format("{0} • {1} {2} {3}", L("SIRADAKİ", "UP NEXT"), nextDate.Day, monthNamesUpper[nextDate.Month], dayNamesUpper[(int)nextDate.DayOfWeek]);
 
-                                calEventsListPanel.Children.Add(new TextBlock
+                                calEventsListPanel.Children.Add(Program.BindRes(new TextBlock
                                 {
                                     Text = nextHdr,
-                                    Foreground = HexBrush("#A8988C"),
                                     FontSize = 9.5,
                                     FontWeight = FontWeights.Bold,
                                     Margin = new Thickness(2, 5, 0, 4)
-                                });
+                                }, TextBlock.ForegroundProperty, "AppTextMuted"));
 
                                 int shownNext = 0;
                                 foreach (CalendarEventItem nev in nextEvents)
@@ -12892,8 +14140,8 @@ namespace OpenWidget
                     evVer = calEventsVersion;
                 }
 
-                string leftSig = string.Format("{0:yyyyMM}|{1:yyyyMMdd}|{2:yyyyMMdd}|{3}|{4}|{5}|{6}",
-                    calDisplayedMonth, calSelectedDate.Date, today, evVer, accentColorHex, quantizedSteps, appLanguage);
+                string leftSig = string.Format("{0:yyyyMM}|{1:yyyyMMdd}|{2:yyyyMMdd}|{3}|{4}|{5}|{6}|{7}|{8}",
+                    calDisplayedMonth, calSelectedDate.Date, today, evVer, accentColorHex, surfaceTintHex ?? "", textColorHex ?? "", quantizedSteps, appLanguage);
                 if (leftSig == lastLeftColumnSignature && calMiniMonthGrid.Children.Count > 0)
                     return;
                 lastLeftColumnSignature = leftSig;
@@ -12921,19 +14169,18 @@ namespace OpenWidget
                         Border subMonthHdr = new Border
                         {
                             Height = subHdrH,
-                            BorderBrush = HexBrush("#362C26"),
                             BorderThickness = new Thickness(0, 1, 0, 0),
                             Margin = new Thickness(0, 3, 0, 1),
                             Padding = new Thickness(2, 3, 2, 1)
                         };
-                        subMonthHdr.Child = new TextBlock
+                        Program.BindRes(subMonthHdr, Border.BorderBrushProperty, "AppDividerBg");
+                        subMonthHdr.Child = Program.BindRes(new TextBlock
                         {
                             Text = monthNamesUpper[monthDate.Month] + " " + monthDate.Year,
-                            Foreground = HexBrush(accentColorHex),
                             FontSize = 9.5,
                             FontWeight = FontWeights.Bold,
                             VerticalAlignment = VerticalAlignment.Center
-                        };
+                        }, TextBlock.ForegroundProperty, "AppAccentFg");
                         calMiniMonthGrid.Children.Add(subMonthHdr);
                         usedH += subHdrH + 4.0;
                     }
@@ -12981,7 +14228,7 @@ namespace OpenWidget
                                 CornerRadius = new CornerRadius(10.5),
                                 Background = isToday
                                     ? HexBrush(accentColorHex)
-                                    : (isSelected ? HexBrush("#38281E") : Brushes.Transparent),
+                                    : (isSelected ? Program.GetAppBrush("SetActiveBtnBg", "#FF32323A") : Brushes.Transparent),
                                 BorderBrush = (!isToday && isSelected) ? HexBrush(accentColorHex) : Brushes.Transparent,
                                 BorderThickness = new Thickness(!isToday && isSelected ? 1.2 : 0),
                                 Cursor = Cursors.Hand,
@@ -12997,7 +14244,7 @@ namespace OpenWidget
                                 FontWeight = (isToday || isSelected) ? FontWeights.Bold : FontWeights.Medium,
                                 Foreground = isToday
                                     ? Brushes.White
-                                    : (isCurrentMonth ? HexBrush("#FAF6F2") : HexBrush("#5E5047")),
+                                    : (isCurrentMonth ? Program.GetAppBrush("AppTextPrimary", "#FFFAF9F7") : Program.GetAppBrush("AppTextDim", "#FF838996")),
                                 HorizontalAlignment = HorizontalAlignment.Center,
                                 VerticalAlignment = VerticalAlignment.Center,
                                 Margin = new Thickness(0, -1, 0, 0)
@@ -13090,8 +14337,6 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(8),
-                Background = HexBrush(isOngoing ? "#AA382920" : "#8828211E"),
-                BorderBrush = HexBrush(isOngoing ? accentColorHex : "#443730"),
                 BorderThickness = new Thickness(isOngoing ? 1.2 : 1),
                 Padding = new Thickness(7, 5, 8, 5),
                 Margin = new Thickness(0, 0, 0, 5),
@@ -13100,6 +14345,8 @@ namespace OpenWidget
                 Tag = "Interactive",
                 ToolTip = ev.Title + (string.IsNullOrEmpty(ev.Location) ? "" : ("\n📍 " + ev.Location)) + (string.IsNullOrEmpty(ev.Description) ? "" : ("\n" + ev.Description))
             };
+            Program.BindRes(card, Border.BackgroundProperty, isOngoing ? "SetActiveCardBg" : "SetCardBg");
+            Program.BindRes(card, Border.BorderBrushProperty, isOngoing ? "SetAccentBorder" : "SetCardBorder");
 
             Grid g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -13122,15 +14369,14 @@ namespace OpenWidget
             titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             titleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            TextBlock txtTitle = new TextBlock
+            TextBlock txtTitle = Program.BindRes(new TextBlock
             {
                 Text = ev.Title,
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 0, 6, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(txtTitle, 0);
             titleRow.Children.Add(txtTitle);
 
@@ -13139,14 +14385,13 @@ namespace OpenWidget
                 : (ev.Start.ToString("HH:mm") + " – " + ev.End.ToString("HH:mm"));
             if (isOngoing) timeBadgeText = L("● ŞİMDİ (", "● NOW (") + ev.End.ToString("HH:mm") + L("'e kadar)", " end)");
 
-            TextBlock txtTime = new TextBlock
+            TextBlock txtTime = Program.BindRes(new TextBlock
             {
                 Text = timeBadgeText,
-                Foreground = HexBrush(isOngoing ? accentColorHex : "#C7B9AE"),
                 FontSize = 10,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
-            };
+            }, TextBlock.ForegroundProperty, isOngoing ? "AppAccentFg" : "AppTextSecondary");
             Grid.SetColumn(txtTime, 1);
             titleRow.Children.Add(txtTime);
             infoStack.Children.Add(titleRow);
@@ -13160,14 +14405,13 @@ namespace OpenWidget
             }
             if (!string.IsNullOrEmpty(subLine))
             {
-                infoStack.Children.Add(new TextBlock
+                infoStack.Children.Add(Program.BindRes(new TextBlock
                 {
                     Text = subLine,
-                    Foreground = HexBrush("#9E8E82"),
                     FontSize = 10,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                     Margin = new Thickness(0, 1.5, 0, 0)
-                });
+                }, TextBlock.ForegroundProperty, "AppTextMuted"));
             }
 
             Grid.SetColumn(infoStack, 1);
@@ -13178,7 +14422,7 @@ namespace OpenWidget
                 string rawToRemove = ev.RawCustomLine;
                 Button btnDel = CreateStyledIconButton("Transparent", "Transparent", L("Bu özel etkinliği sil", "Delete custom event"));
                 btnDel.Padding = new Thickness(4, 0, 2, 0);
-                btnDel.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#8C7A6B"), FontSize = 9.5 };
+                btnDel.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 9.5 }, TextBlock.ForegroundProperty, "AppTextDim");
                 btnDel.Click += (s, e) =>
                 {
                     RemoveCustomCalendarEvent(rawToRemove);
@@ -13189,8 +14433,8 @@ namespace OpenWidget
             }
 
             card.Child = g;
-            card.MouseEnter += (s, e) => card.Background = HexBrush("#BB382D27");
-            card.MouseLeave += (s, e) => card.Background = HexBrush(isOngoing ? "#AA382920" : "#8828211E");
+            card.MouseEnter += (s, e) => card.Background = Program.GetAppBrush("SetActiveCardBg", "#7832323A");
+            card.MouseLeave += (s, e) => Program.BindRes(card, Border.BackgroundProperty, isOngoing ? "SetActiveCardBg" : "SetCardBg");
             card.MouseLeftButtonDown += (s, e) =>
             {
                 if (!string.IsNullOrEmpty(ev.HtmlLink))
@@ -14119,29 +15363,29 @@ namespace OpenWidget
             topBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(new TextBlock
+            titleStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("⏱ Aktivite Widgeti", "⏱ Activity Widget"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 5, 0)
-            });
-            btnTimerJournalAdd = CreateStyledIconButton("#2E2520", "#4A3C34", L("Görev (To-Do) veya günlük notu ekle", "Add To-Do task or daily journal note"));
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            btnTimerJournalAdd = CreateStyledIconButton("Transparent", "Transparent", L("Görev (To-Do) veya günlük notu ekle", "Add To-Do task or daily journal note"));
+            Program.BindRes(btnTimerJournalAdd, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnTimerJournalAdd, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnTimerJournalAdd.Width = 20;
             btnTimerJournalAdd.Height = 19;
             btnTimerJournalAdd.Padding = new Thickness(0);
             btnTimerJournalAdd.Margin = new Thickness(0, 0, 8, 0);
             btnTimerJournalAdd.Tag = "Interactive";
-            btnTimerJournalAdd.Content = new TextBlock
+            btnTimerJournalAdd.Content = Program.BindRes(new TextBlock
             {
                 Text = "+",
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
-                Foreground = HexBrush("#FAF6F2"),
                 Margin = new Thickness(0, -1.5, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppAccentFg");
             btnTimerJournalAdd.Click += (s, e) => ShowTimerQuickAddMenu(btnTimerJournalAdd);
             titleStack.Children.Add(btnTimerJournalAdd);
             Grid.SetColumn(titleStack, 0);
@@ -14163,16 +15407,17 @@ namespace OpenWidget
             for (int i = 0; i < 3; i++)
             {
                 int mIdx = i;
-                Button mb = CreateStyledIconButton("#26201D", "#3E322B", modeTips[i]);
+                Button mb = CreateStyledIconButton("Transparent", "Transparent", modeTips[i]);
+                Program.BindRes(mb, Button.BackgroundProperty, "AppSubBtnBg");
+                Program.BindRes(mb, Button.BorderBrushProperty, "AppSubBtnBorder");
                 mb.Padding = new Thickness(8, 3, 8, 3);
                 mb.Margin = new Thickness(i == 0 ? 0 : 4, 0, 0, 0);
-                mb.Content = new TextBlock
+                mb.Content = Program.BindRes(new TextBlock
                 {
                     Text = modeLabels[i],
                     FontSize = 10,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = HexBrush("#C7B9AE")
-                };
+                    FontWeight = FontWeights.SemiBold
+                }, TextBlock.ForegroundProperty, "AppTextMuted");
                 mb.Click += (s, e) => SwitchTimerMode(mIdx);
                 btnTimerModes[i] = mb;
                 modeSwitcherPanel.Children.Add(mb);
@@ -14186,17 +15431,18 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Center,
                 Tag = "Interactive"
             };
-            Button btnPomoSettings = CreateStyledIconButton("#26201D", "Transparent", L("Aktivite ayarları, renkler ve günlere detaylı bakış", "Activity settings, mode colors & detailed day view"));
+            Button btnPomoSettings = CreateStyledIconButton("Transparent", "Transparent", L("Aktivite ayarları, renkler ve günlere detaylı bakış", "Activity settings, mode colors & detailed day view"));
+            Program.BindRes(btnPomoSettings, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnPomoSettings, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnPomoSettings.Padding = new Thickness(7, 3, 7, 3);
             btnPomoSettings.Margin = new Thickness(6, 0, 4, 0);
-            btnPomoSettings.Content = new TextBlock { Text = L("⚙ Ayarlar", "⚙ Config"), Foreground = HexBrush("#C7B9AE"), FontSize = 10, FontWeight = FontWeights.SemiBold };
+            btnPomoSettings.Content = Program.BindRes(new TextBlock { Text = L("⚙ Ayarlar", "⚙ Config"), FontSize = 10, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnPomoSettings.Click += (s, e) => OpenTimerSettingsWindow();
             rightUtilBtns.Children.Add(btnPomoSettings);
 
-            btnTimerLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Sabit / Taşınabilir Modu Değiştir", "Toggle Lock / Draggable Mode"));
+            btnTimerLockDrag = CreateStyledIconButton("Transparent", "Transparent", L("Sabit / Taşınabilir Modu Değiştir", "Toggle Lock / Draggable Mode"));
             btnTimerLockDrag.Width = 24;
             btnTimerLockDrag.Height = 22;
-            btnTimerLockDrag.Content = new TextBlock { Text = isDraggable ? "🔓" : "📌", FontSize = 10.5, Foreground = HexBrush("#C7B9AE") };
             btnTimerLockDrag.Click += (s, e) => ToggleDraggableMode();
             rightUtilBtns.Children.Add(btnTimerLockDrag);
 
@@ -14211,27 +15457,26 @@ namespace OpenWidget
             middleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
             middleGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(0.58, GridUnitType.Star) });
 
-            Border dialCard = new Border
+            timerDialCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush("#77221B18"),
-                BorderBrush = HexBrush("#3E322B"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8)
             };
+            Program.BindRes(timerDialCard, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(timerDialCard, Border.BorderBrushProperty, "SetCardBorder");
 
             Grid dialLayout = new Grid();
             dialLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             dialLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            txtTimerDialPhase = new TextBlock
+            txtTimerDialPhase = Program.BindRes(new TextBlock
             {
                 Text = L("Zamanlayıcı", "Stopwatch"),
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 10,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 4)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetRow(txtTimerDialPhase, 0);
             dialLayout.Children.Add(txtTimerDialPhase);
 
@@ -14245,10 +15490,10 @@ namespace OpenWidget
                 Width = 108,
                 Height = 108,
                 CornerRadius = new CornerRadius(54),
-                Background = HexBrush("#662E2520"),
-                BorderBrush = HexBrush("#443730"),
                 BorderThickness = new Thickness(1.2)
             };
+            Program.BindRes(timerDialInnerCircle, Border.BackgroundProperty, "AppTrackBg");
+            Program.BindRes(timerDialInnerCircle, Border.BorderBrushProperty, "SetCardBorder");
             dialFace.Children.Add(timerDialInnerCircle);
 
             Canvas tickCanvas = new Canvas { Width = 114, Height = 114, IsHitTestVisible = false };
@@ -14264,11 +15509,11 @@ namespace OpenWidget
                     Y1 = cy + r1 * Math.Sin(rad),
                     X2 = cx + r2 * Math.Cos(rad),
                     Y2 = cy + r2 * Math.Sin(rad),
-                    Stroke = HexBrush("#50433B"),
                     StrokeThickness = 2.0,
                     StrokeStartLineCap = PenLineCap.Round,
                     StrokeEndLineCap = PenLineCap.Round
                 };
+                Program.BindRes(tick, Line.StrokeProperty, "AppDividerBg");
                 timerDialTicks[t] = tick;
                 tickCanvas.Children.Add(tick);
             }
@@ -14279,22 +15524,20 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            txtTimerDialCenter = new TextBlock
+            txtTimerDialCenter = Program.BindRes(new TextBlock
             {
                 Text = "00:00",
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 18.5,
                 FontWeight = FontWeights.Bold,
                 HorizontalAlignment = HorizontalAlignment.Center
-            };
-            txtTimerDialSub = new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtTimerDialSub = Program.BindRes(new TextBlock
             {
                 Text = L("⏱ Hazır", "⏱ Ready"),
-                Foreground = HexBrush("#A8988C"),
                 FontSize = 9.5,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, -1, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             dialCenterText.Children.Add(txtTimerDialCenter);
             dialCenterText.Children.Add(txtTimerDialSub);
             dialFace.Children.Add(dialCenterText);
@@ -14372,21 +15615,20 @@ namespace OpenWidget
                 Height = 28,
                 Margin = new Thickness(0, 8, 0, 0),
                 Cursor = Cursors.Hand,
-                Background = HexBrush("#2C2420"),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 ToolTip = L("Süreyi sıfırla (Ders modunda Odak/Mola geçişi için 2 kez tıkla)", "Reset timer (Click twice in Study mode to switch Focus/Break)"),
                 Tag = "Interactive",
                 Template = circleTpl
             };
-            btnPomoReset.Content = new TextBlock
+            Program.BindRes(btnPomoReset, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnPomoReset, Button.BorderBrushProperty, "AppSubBtnBorder");
+            btnPomoReset.Content = Program.BindRes(new TextBlock
             {
                 Text = "↺",
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 13,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, -1, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnPomoReset.Click += (s, e) =>
             {
                 if (timerCurrentMode == 0)
@@ -14431,9 +15673,9 @@ namespace OpenWidget
             };
             Grid.SetRow(dialViewbox, 1);
             dialLayout.Children.Add(dialViewbox);
-            dialCard.Child = dialLayout;
-            Grid.SetColumn(dialCard, 0);
-            middleGrid.Children.Add(dialCard);
+            timerDialCard.Child = dialLayout;
+            Grid.SetColumn(timerDialCard, 0);
+            middleGrid.Children.Add(timerDialCard);
 
             Grid rightStatsGrid = new Grid();
             rightStatsGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -14444,14 +15686,14 @@ namespace OpenWidget
             {
                 Visibility = Visibility.Collapsed,
                 CornerRadius = new CornerRadius(9),
-                Background = HexBrush("#F2241D19"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(9, 6, 9, 6),
                 Margin = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Top,
                 Tag = "Interactive"
             };
+            Program.BindRes(timerPomoSettingsPopup, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(timerPomoSettingsPopup, Border.BorderBrushProperty, "SetAccentBorder");
             Panel.SetZIndex(timerPomoSettingsPopup, 10);
             StackPanel psStack = new StackPanel();
             Grid psRow = new Grid();
@@ -14460,14 +15702,18 @@ namespace OpenWidget
 
             string minUnit = L(" dk", " min");
             StackPanel fAdj = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            fAdj.Children.Add(new TextBlock { Text = L("Odak:", "Focus:"), Foreground = HexBrush("#C7B9AE"), FontSize = 10.5, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
-            Button bfMinus = CreateStyledIconButton("#221C18", "#4A3C34", L("Odak süresini azalt", "Decrease focus duration"));
+            fAdj.Children.Add(Program.BindRes(new TextBlock { Text = L("Odak:", "Focus:"), FontSize = 10.5, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            Button bfMinus = CreateStyledIconButton("Transparent", "Transparent", L("Odak süresini azalt", "Decrease focus duration"));
+            Program.BindRes(bfMinus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bfMinus, Button.BorderBrushProperty, "SetBtnBorder");
             bfMinus.Padding = new Thickness(5, 1, 5, 1);
-            bfMinus.Content = new TextBlock { Text = "−", Foreground = HexBrush("#FAF6F2"), FontSize = 10.5 };
-            txtPomoFocusSettingVal = new TextBlock { Text = pomoFocusMinutes + minUnit, Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.Bold, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
-            Button bfPlus = CreateStyledIconButton("#221C18", "#4A3C34", L("Odak süresini artır", "Increase focus duration"));
+            bfMinus.Content = Program.BindRes(new TextBlock { Text = "−", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtPomoFocusSettingVal = Program.BindRes(new TextBlock { Text = pomoFocusMinutes + minUnit, FontSize = 10.5, FontWeight = FontWeights.Bold, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Button bfPlus = CreateStyledIconButton("Transparent", "Transparent", L("Odak süresini artır", "Increase focus duration"));
+            Program.BindRes(bfPlus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bfPlus, Button.BorderBrushProperty, "SetBtnBorder");
             bfPlus.Padding = new Thickness(5, 1, 5, 1);
-            bfPlus.Content = new TextBlock { Text = "+", Foreground = HexBrush("#FAF6F2"), FontSize = 10.5 };
+            bfPlus.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             bfMinus.Click += (s, e) => AdjustPomodoroSettings(-5, 0);
             bfPlus.Click += (s, e) => AdjustPomodoroSettings(5, 0);
             fAdj.Children.Add(bfMinus); fAdj.Children.Add(txtPomoFocusSettingVal); fAdj.Children.Add(bfPlus);
@@ -14475,14 +15721,18 @@ namespace OpenWidget
             psRow.Children.Add(fAdj);
 
             StackPanel bAdj = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
-            bAdj.Children.Add(new TextBlock { Text = L("Mola:", "Break:"), Foreground = HexBrush("#C7B9AE"), FontSize = 10.5, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center });
-            Button bbMinus = CreateStyledIconButton("#221C18", "#4A3C34", L("Mola süresini azalt", "Decrease break duration"));
+            bAdj.Children.Add(Program.BindRes(new TextBlock { Text = L("Mola:", "Break:"), FontSize = 10.5, Margin = new Thickness(0, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            Button bbMinus = CreateStyledIconButton("Transparent", "Transparent", L("Mola süresini azalt", "Decrease break duration"));
+            Program.BindRes(bbMinus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bbMinus, Button.BorderBrushProperty, "SetBtnBorder");
             bbMinus.Padding = new Thickness(5, 1, 5, 1);
-            bbMinus.Content = new TextBlock { Text = "−", Foreground = HexBrush("#FAF6F2"), FontSize = 10.5 };
-            txtPomoBreakSettingVal = new TextBlock { Text = pomoBreakMinutes + minUnit, Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.Bold, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center };
-            Button bbPlus = CreateStyledIconButton("#221C18", "#4A3C34", L("Mola süresini artır", "Increase break duration"));
+            bbMinus.Content = Program.BindRes(new TextBlock { Text = "−", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtPomoBreakSettingVal = Program.BindRes(new TextBlock { Text = pomoBreakMinutes + minUnit, FontSize = 10.5, FontWeight = FontWeights.Bold, Margin = new Thickness(5, 0, 5, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Button bbPlus = CreateStyledIconButton("Transparent", "Transparent", L("Mola süresini artır", "Increase break duration"));
+            Program.BindRes(bbPlus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bbPlus, Button.BorderBrushProperty, "SetBtnBorder");
             bbPlus.Padding = new Thickness(5, 1, 5, 1);
-            bbPlus.Content = new TextBlock { Text = "+", Foreground = HexBrush("#FAF6F2"), FontSize = 10.5 };
+            bbPlus.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             bbMinus.Click += (s, e) => AdjustPomodoroSettings(0, -1);
             bbPlus.Click += (s, e) => AdjustPomodoroSettings(0, 1);
             bAdj.Children.Add(bbMinus); bAdj.Children.Add(txtPomoBreakSettingVal); bAdj.Children.Add(bbPlus);
@@ -14496,10 +15746,12 @@ namespace OpenWidget
             {
                 int pf = pPresets[pi, 0];
                 int pb = pPresets[pi, 1];
-                Button bp = CreateStyledIconButton("#26201D", "#3E322B", pf + L(" dk odak / ", "m focus / ") + pb + L(" dk mola", "m break"));
+                Button bp = CreateStyledIconButton("Transparent", "Transparent", pf + L(" dk odak / ", "m focus / ") + pb + L(" dk mola", "m break"));
+                Program.BindRes(bp, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(bp, Button.BorderBrushProperty, "SetBtnBorder");
                 bp.Padding = new Thickness(6, 2, 6, 2);
                 bp.Margin = new Thickness(0, 0, 4, 0);
-                bp.Content = new TextBlock { Text = pf + "/" + pb, Foreground = HexBrush("#D7CBC2"), FontSize = 9.5, FontWeight = FontWeights.SemiBold };
+                bp.Content = Program.BindRes(new TextBlock { Text = pf + "/" + pb, FontSize = 9.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
                 bp.Click += (s, e) =>
                 {
                     pomoFocusMinutes = pf;
@@ -14534,14 +15786,14 @@ namespace OpenWidget
             Grid.SetRow(middleGrid, 1);
             rootGrid.Children.Add(middleGrid);
 
-            Border heatmapBorder = new Border
+            timerHeatmapBorder = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = HexBrush("#661E1815"),
-                BorderBrush = HexBrush("#382E28"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 6, 8, 6)
             };
+            Program.BindRes(timerHeatmapBorder, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(timerHeatmapBorder, Border.BorderBrushProperty, "SetCardBorder");
 
             timerHeatmapHost = new Grid
             {
@@ -14566,9 +15818,9 @@ namespace OpenWidget
                 }
             };
 
-            heatmapBorder.Child = timerHeatmapHost;
-            Grid.SetRow(heatmapBorder, 2);
-            rootGrid.Children.Add(heatmapBorder);
+            timerHeatmapBorder.Child = timerHeatmapHost;
+            Grid.SetRow(timerHeatmapBorder, 2);
+            rootGrid.Children.Add(timerHeatmapBorder);
 
             timerResizeGrip = new Border
             {
@@ -14578,7 +15830,7 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, -8, -4),
                 Visibility = isDraggable ? Visibility.Visible : Visibility.Collapsed,
-                Child = new TextBlock { Text = "◢", FontSize = 9, Foreground = HexBrush("#8C7A6B") }
+                Child = Program.BindRes(new TextBlock { Text = "◢", FontSize = 9 }, TextBlock.ForegroundProperty, "AppAccentFg")
             };
             Grid.SetRow(timerResizeGrip, 2);
             rootGrid.Children.Add(timerResizeGrip);
@@ -14593,12 +15845,12 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(9),
-                Background = HexBrush("#7728211E"),
-                BorderBrush = HexBrush("#3E322B"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(9, 7, 10, 7),
                 Margin = new Thickness(0, 0, 0, isLast ? 0 : 6)
             };
+            Program.BindRes(card, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetCardBorder");
 
             Grid g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -14617,27 +15869,25 @@ namespace OpenWidget
             Grid.SetColumn(accentBar, 0);
             g.Children.Add(accentBar);
 
-            TextBlock lbl = new TextBlock
+            TextBlock lbl = Program.BindRes(new TextBlock
             {
                 Text = label,
-                Foreground = HexBrush("#D7CBC2"),
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
             Grid.SetColumn(lbl, 1);
             g.Children.Add(lbl);
 
-            valueTextBlock = new TextBlock
+            valueTextBlock = Program.BindRes(new TextBlock
             {
                 Text = L("0 dk", "0 min"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(valueTextBlock, 2);
             g.Children.Add(valueTextBlock);
 
@@ -14697,8 +15947,8 @@ namespace OpenWidget
                 double squareSize = Math.Max(4.0, Math.Floor(cellStep - gap));
                 double cornerRad = Math.Max(1.4, Math.Round(squareSize * 0.22, 1));
                 CornerRadius cellCorner = new CornerRadius(cornerRad);
-                Brush todayBorderBrush = HexBrush("#FAF6F2");
-                Brush monthLabelBrush = HexBrush("#9E8E82");
+                Brush todayBorderBrush = Program.GetAppBrush("AppTextPrimary", "#FFFAF9F7");
+                Brush monthLabelBrush = Program.GetAppBrush("AppTextMuted", "#FFB0B5BF");
 
                 DateTime gridStartMonday = currentWeekMonday.AddDays(-(weeksCount - 1) * 7);
                 double[] rowY = new double[7];
@@ -14827,9 +16077,9 @@ namespace OpenWidget
 
         private Brush BuildStackedHourBrush(int studySec, int workSec, int gameSec, int pcSec)
         {
-            Color emptyDark = Color.FromRgb(34, 29, 26);
+            Color emptyDark = BlendColors(Color.FromRgb(26, 26, 30), GetSurfaceTintColor(), 0.14, 255);
             Color accent = ParseColor(accentColorHex);
-            cachedHeatmapAccentHex = accentColorHex;
+            cachedHeatmapAccentHex = accentColorHex + "|" + (surfaceTintHex ?? "") + "|" + (textColorHex ?? "");
 
             double uptimeRatio = Math.Max(0.0, Math.Min(1.0, (Math.Max(0, pcSec) / 3600.0) / 8.0));
             Color defaultCol = BlendColors(emptyDark, accent, uptimeRatio, 255);
@@ -15449,13 +16699,16 @@ namespace OpenWidget
                     Button mb = btnTimerModes[i];
                     if (mb == null) continue;
                     bool isActive = (i == 2) ? (timerCurrentMode == 2 || timerCurrentMode == 3) : (timerCurrentMode == i);
-                    mb.Background = HexBrush(isActive ? "#38281E" : "#221C18");
-                    mb.BorderBrush = HexBrush(isActive ? modeHighlightHex[i] : "#3A2F29");
+                    Program.BindRes(mb, Button.BackgroundProperty, isActive ? "SetActiveBtnBg" : "AppSubBtnBg");
+                    if (isActive)
+                        mb.BorderBrush = HexBrush(modeHighlightHex[i]);
+                    else
+                        Program.BindRes(mb, Button.BorderBrushProperty, "AppSubBtnBorder");
                     TextBlock tb = mb.Content as TextBlock;
                     if (tb != null)
                     {
                         if (i == 2) tb.Text = timerCurrentMode == 3 ? L("💼 İş Modu", "💼 Work") : L("📚 Ders Modu", "📚 Study");
-                        tb.Foreground = HexBrush(isActive ? "#FAF6F2" : "#9E8E82");
+                        Program.BindRes(tb, TextBlock.ForegroundProperty, isActive ? "AppTextPrimary" : "AppTextMuted");
                     }
                 }
 
@@ -15532,21 +16785,25 @@ namespace OpenWidget
                 txtTimerDialCenter.Text = dialCenterStr;
                 txtTimerDialCenter.FontSize = dialCenterStr.Length >= 7 ? 15.0 : 18.5;
 
-                if (litTicks != lastRenderedLitTicks || !string.Equals(activeTickHex, lastRenderedTickHex, StringComparison.Ordinal))
+                string tickCheckKey = activeTickHex + "|" + (surfaceTintHex ?? "") + "|" + (textColorHex ?? "");
+                if (litTicks != lastRenderedLitTicks || !string.Equals(tickCheckKey, lastRenderedTickHex, StringComparison.Ordinal))
                 {
                     Brush litBrush = HexBrush(activeTickHex);
-                    Brush dimBrush = HexBrush("#443730");
                     for (int t = 0; t < 24; t++)
                     {
                         if (timerDialTicks[t] != null)
-                            timerDialTicks[t].Stroke = (t < litTicks) ? litBrush : dimBrush;
+                        {
+                            if (t < litTicks) timerDialTicks[t].Stroke = litBrush;
+                            else Program.BindRes(timerDialTicks[t], Line.StrokeProperty, "AppDividerBg");
+                        }
                     }
                     lastRenderedLitTicks = litTicks;
-                    lastRenderedTickHex = activeTickHex;
+                    lastRenderedTickHex = tickCheckKey;
                 }
                 if (timerDialInnerCircle != null)
                 {
-                    timerDialInnerCircle.BorderBrush = HexBrush(activeRunning ? activeTickHex : "#443730");
+                    if (activeRunning) timerDialInnerCircle.BorderBrush = HexBrush(activeTickHex);
+                    else Program.BindRes(timerDialInnerCircle, Border.BorderBrushProperty, "SetCardBorder");
                 }
 
                 if (txtPomoPlayPauseIcon != null && btnPomoPlayPause != null)
@@ -15554,7 +16811,7 @@ namespace OpenWidget
                     txtPomoPlayPauseIcon.Text = activeRunning ? "⏸" : "▶";
                     txtPomoPlayPauseIcon.Margin = new Thickness(activeRunning ? 0 : 1.5, 0, 0, 0);
 
-                    string playBtnKey = timerCurrentMode + "|" + (activeRunning ? "1" : "0") + "|" + accentColorHex + "|" + timerStudyColorHex + "|" + timerWorkColorHex + "|" + timerGameColorHex + "|" + appLanguage;
+                    string playBtnKey = timerCurrentMode + "|" + (activeRunning ? "1" : "0") + "|" + accentColorHex + "|" + (surfaceTintHex ?? "") + "|" + timerStudyColorHex + "|" + timerWorkColorHex + "|" + timerGameColorHex + "|" + appLanguage;
                     if (!string.Equals(playBtnKey, lastPlayBtnBrushKey, StringComparison.Ordinal))
                     {
                         Color modeBase = timerCurrentMode == 0
@@ -15564,7 +16821,7 @@ namespace OpenWidget
                                 : (timerCurrentMode == 3 ? ParseColor(timerWorkColorHex) : ParseColor(timerStudyColorHex)));
                         Color btnBgCol = activeRunning
                             ? modeBase
-                            : BlendColors(Color.FromRgb(26, 22, 19), modeBase, 0.72, 255);
+                            : BlendColors(BlendColors(Color.FromRgb(22, 22, 26), GetSurfaceTintColor(), 0.14, 255), modeBase, 0.72, 255);
                         Color btnBdCol = BlendColors(modeBase, Colors.White, activeRunning ? 0.38 : 0.25, 255);
 
                         SolidColorBrush bgBr = new SolidColorBrush(btnBgCol);
@@ -15590,8 +16847,8 @@ namespace OpenWidget
                 if (btnTimerJournalAdd != null)
                 {
                     bool hasTodayNote = !string.IsNullOrWhiteSpace(rec.JournalNote);
-                    btnTimerJournalAdd.BorderBrush = HexBrush(hasTodayNote ? accentColorHex : "#4A3C34");
-                    btnTimerJournalAdd.Background = HexBrush(hasTodayNote ? "#38281E" : "#2E2520");
+                    Program.BindRes(btnTimerJournalAdd, Button.BorderBrushProperty, hasTodayNote ? "SetAccentBorder" : "AppSubBtnBorder");
+                    Program.BindRes(btnTimerJournalAdd, Button.BackgroundProperty, hasTodayNote ? "SetActiveBtnBg" : "AppSubBtnBg");
                 }
             }
             catch { }
@@ -15602,11 +16859,11 @@ namespace OpenWidget
             if (timerOuterBorder == null) return;
             try
             {
-                Color accent = ParseColor(accentColorHex);
+                Color surface = GetSurfaceTintColor();
                 byte mainAlpha = (byte)Math.Round((bgOpacityPercent / 100.0) * 255.0);
-                Color darkTop = BlendColors(Color.FromRgb(22, 19, 17), accent, 0.08, mainAlpha);
-                Color darkBottom = BlendColors(Color.FromRgb(28, 24, 21), accent, 0.12, mainAlpha);
-                Color outerBorderCol = BlendColors(Color.FromRgb(56, 48, 42), accent, 0.35, 220);
+                Color darkTop = BlendColors(Color.FromRgb(18, 18, 21), surface, 0.09, mainAlpha);
+                Color darkBottom = BlendColors(Color.FromRgb(23, 23, 27), surface, 0.13, mainAlpha);
+                Color outerBorderCol = BlendColors(Color.FromRgb(46, 46, 52), surface, 0.35, 220);
 
                 LinearGradientBrush grad = new LinearGradientBrush(darkTop, darkBottom, new Point(0, 0), new Point(0, 1));
                 grad.Freeze();
@@ -15616,14 +16873,13 @@ namespace OpenWidget
                 ob.Freeze();
                 timerOuterBorder.BorderBrush = ob;
 
-                if (timerPomoSettingsPopup != null)
-                    timerPomoSettingsPopup.BorderBrush = HexBrush(accentColorHex);
                 if (timerStudyStatBar != null) timerStudyStatBar.Background = BuildSplitBrush(timerStudyColorHex, timerWorkColorHex, true);
                 if (timerGameStatBar != null) timerGameStatBar.Background = HexBrush(timerGameColorHex);
                 if (timerPcStatBar != null) timerPcStatBar.Background = HexBrush(accentColorHex);
 
+                string hmThemeKey = accentColorHex + "|" + (surfaceTintHex ?? "") + "|" + (textColorHex ?? "");
                 if (timerHeatmapCanvas != null && (heatmapCellPool.Count == 0 ||
-                    !string.Equals(cachedHeatmapAccentHex, accentColorHex, StringComparison.OrdinalIgnoreCase)))
+                    !string.Equals(cachedHeatmapAccentHex, hmThemeKey, StringComparison.OrdinalIgnoreCase)))
                 {
                     BuildTimerHeatmapGrid();
                 }
@@ -15667,12 +16923,12 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                Background = HexBrush("#F71B1613"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.5),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(8)
             };
+            Program.BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
             card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.72 };
 
             Grid root = new Grid();
@@ -15702,15 +16958,17 @@ namespace OpenWidget
                 : string.Format("{0} {1} {2} {3}", dateKey.Day, monthsFull[dateKey.Month], dateKey.Year, daysFull[(int)dateKey.DayOfWeek]);
 
             StackPanel hdrLeft = new StackPanel();
-            hdrLeft.Children.Add(new TextBlock { Text = L("📝 Günlük Kaydı", "📝 Daily Journal"), Foreground = HexBrush("#FAF6F2"), FontSize = 14.5, FontWeight = FontWeights.Bold });
-            hdrLeft.Children.Add(new TextBlock { Text = formattedDate, Foreground = HexBrush(accentColorHex), FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 1, 0, 0) });
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock { Text = L("📝 Günlük Kaydı", "📝 Daily Journal"), FontSize = 14.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock { Text = formattedDate, FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 1, 0, 0) }, TextBlock.ForegroundProperty, "AppAccentFg"));
             Grid.SetColumn(hdrLeft, 0);
             hdr.Children.Add(hdrLeft);
 
-            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat", "Close"));
+            Button btnClose = CreateStyledIconButton("Transparent", "Transparent", L("Kapat", "Close"));
+            Program.BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
             btnClose.Padding = new Thickness(9, 4, 9, 4);
             btnClose.VerticalAlignment = VerticalAlignment.Top;
-            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnClose.Click += (s, e) => dailyJournalWindow.Close();
             Grid.SetColumn(btnClose, 1);
             hdr.Children.Add(btnClose);
@@ -15722,31 +16980,26 @@ namespace OpenWidget
             string existingNote = existingRec != null && !string.IsNullOrWhiteSpace(existingRec.JournalNote) ? existingRec.JournalNote.Trim() : "";
 
             Grid editorHost = new Grid { Margin = new Thickness(0, 0, 0, 10) };
-            TextBox txtNote = new TextBox
+            TextBox txtNote = Program.BindRes(Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = existingNote,
                 AcceptsReturn = true,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = HexBrush("#161210"),
-                Foreground = HexBrush("#FAF6F2"),
-                CaretBrush = HexBrush(accentColorHex),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8),
                 FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Top
-            };
-            TextBlock txtPlaceholder = new TextBlock
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.CaretBrushProperty, "AppAccentFg"), TextBox.BorderBrushProperty, "SetBtnBorder");
+            TextBlock txtPlaceholder = Program.BindRes(new TextBlock
             {
                 Text = L("Bugün neler yaptın? Kısaca not alabilirsin... (Ctrl+Enter ile kaydet)", "What did you work on today? Write a short note... (Ctrl+Enter to save)"),
-                Foreground = HexBrush("#6E6057"),
                 FontSize = 11.5,
                 Margin = new Thickness(12, 9, 12, 9),
                 IsHitTestVisible = false,
                 TextWrapping = TextWrapping.Wrap,
                 Visibility = string.IsNullOrEmpty(existingNote) ? Visibility.Visible : Visibility.Collapsed
-            };
+            }, TextBlock.ForegroundProperty, "AppTextDim");
             txtNote.TextChanged += (s, e) =>
             {
                 txtPlaceholder.Visibility = string.IsNullOrEmpty(txtNote.Text) ? Visibility.Visible : Visibility.Collapsed;
@@ -15783,17 +17036,21 @@ namespace OpenWidget
             Grid.SetColumn(btnDelete, 0);
             footer.Children.Add(btnDelete);
 
-            Button btnCancel = CreateStyledIconButton("#26201D", "#463932", L("İptal", "Cancel"));
+            Button btnCancel = CreateStyledIconButton("Transparent", "Transparent", L("İptal", "Cancel"));
+            Program.BindRes(btnCancel, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnCancel, Button.BorderBrushProperty, "SetBtnBorder");
             btnCancel.Padding = new Thickness(12, 6, 12, 6);
             btnCancel.Margin = new Thickness(0, 0, 8, 0);
-            btnCancel.Content = new TextBlock { Text = L("İptal", "Cancel"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            btnCancel.Content = Program.BindRes(new TextBlock { Text = L("İptal", "Cancel"), FontSize = 11.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnCancel.Click += (s, e) => dailyJournalWindow.Close();
             Grid.SetColumn(btnCancel, 2);
             footer.Children.Add(btnCancel);
 
-            Button btnSave = CreateStyledIconButton("#38281E", accentColorHex, L("Günlüğü kaydet (Ctrl+Enter)", "Save journal (Ctrl+Enter)"));
+            Button btnSave = CreateStyledIconButton("Transparent", "Transparent", L("Günlüğü kaydet (Ctrl+Enter)", "Save journal (Ctrl+Enter)"));
+            Program.BindRes(btnSave, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnSave, Button.BorderBrushProperty, "SetAccentBorder");
             btnSave.Padding = new Thickness(14, 6, 14, 6);
-            btnSave.Content = new TextBlock { Text = L("✓ Kaydet", "✓ Save"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold };
+            btnSave.Content = Program.BindRes(new TextBlock { Text = L("✓ Kaydet", "✓ Save"), FontSize = 11.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnSave.Click += (s, e) => commitJournal(txtNote.Text);
             Grid.SetColumn(btnSave, 3);
             footer.Children.Add(btnSave);
@@ -15854,12 +17111,12 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                Background = HexBrush("#F71B1613"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.5),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(8)
             };
+            Program.BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
             card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.68 };
 
             Grid rootLayout = new Grid();
@@ -15878,14 +17135,16 @@ namespace OpenWidget
             hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel hdrTitles = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
-            hdrTitles.Children.Add(new TextBlock { Text = L("⏱ Aktivite Widgeti Ayarları", "⏱ Activity Widget Settings"), Foreground = HexBrush("#FAF6F2"), FontSize = 14.5, FontWeight = FontWeights.Bold });
-            hdrTitles.Children.Add(new TextBlock { Text = L("Günlere detaylı bakış, Pomodoro süreleri ve ders/iş/oyun renkleri", "Detailed day view, Pomodoro durations & mode colors"), Foreground = HexBrush("#9E8E82"), FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) });
+            hdrTitles.Children.Add(Program.BindRes(new TextBlock { Text = L("⏱ Aktivite Widgeti Ayarları", "⏱ Activity Widget Settings"), FontSize = 14.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            hdrTitles.Children.Add(Program.BindRes(new TextBlock { Text = L("Günlere detaylı bakış, Pomodoro süreleri ve ders/iş/oyun renkleri", "Detailed day view, Pomodoro durations & mode colors"), FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(hdrTitles, 0);
             hdr.Children.Add(hdrTitles);
 
-            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat", "Close"));
+            Button btnClose = CreateStyledIconButton("Transparent", "Transparent", L("Kapat", "Close"));
+            Program.BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
             btnClose.Padding = new Thickness(9, 4, 9, 4);
-            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnClose.Click += (s, e) => timerSettingsWindow.Close();
             Grid.SetColumn(btnClose, 1);
             hdr.Children.Add(btnClose);
@@ -15910,13 +17169,15 @@ namespace OpenWidget
                 L("📊 Günlere Detaylı Bakış", "📊 Detailed Day View"),
                 L("Takvim karesine basarak o gün oynadığın oyunları, çalışma ve PC süreni detaylı incele", "Click any activity square to inspect games played, study & PC time"));
             StackPanel detailStack = (StackPanel)detailCard.Child;
-            Button btnOpenDetail = CreateStretchSettingsButton("#38281E", accentColorHex, L("Günlere detaylı bakış penceresini aç", "Open detailed day view window"));
+            Button btnOpenDetail = CreateStretchSettingsButton("Transparent", "Transparent", L("Günlere detaylı bakış penceresini aç", "Open detailed day view window"));
+            Program.BindRes(btnOpenDetail, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnOpenDetail, Button.BorderBrushProperty, "SetAccentBorder");
             btnOpenDetail.Padding = new Thickness(12, 9, 12, 9);
             Grid openDetGrid = new Grid();
             openDetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             openDetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            openDetGrid.Children.Add(new TextBlock { Text = L("🔍 Günlere Detaylı Bak (Oyun Geçmişi)", "🔍 Detailed Day Breakdown (Game History)"), Foreground = HexBrush("#FAF6F2"), FontSize = 12, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center });
-            TextBlock arrowTb = new TextBlock { Text = L("Aç →", "Open →"), Foreground = HexBrush(accentColorHex), FontSize = 11.5, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
+            openDetGrid.Children.Add(Program.BindRes(new TextBlock { Text = L("🔍 Günlere Detaylı Bak (Oyun Geçmişi)", "🔍 Detailed Day Breakdown (Game History)"), FontSize = 12, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            TextBlock arrowTb = Program.BindRes(new TextBlock { Text = L("Aç →", "Open →"), FontSize = 11.5, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppAccentFg");
             Grid.SetColumn(arrowTb, 1);
             openDetGrid.Children.Add(arrowTb);
             btnOpenDetail.Content = openDetGrid;
@@ -15934,14 +17195,18 @@ namespace OpenWidget
 
             string unitStr = L(" dk", " min");
             StackPanel fAdj = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            fAdj.Children.Add(new TextBlock { Text = L("Odak:", "Focus:"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
-            Button bfMinus = CreateStyledIconButton("#221C18", "#4A3C34", L("Odak süresini azalt (-5 dk)", "Decrease focus (-5m)"));
+            fAdj.Children.Add(Program.BindRes(new TextBlock { Text = L("Odak:", "Focus:"), FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            Button bfMinus = CreateStyledIconButton("Transparent", "Transparent", L("Odak süresini azalt (-5 dk)", "Decrease focus (-5m)"));
+            Program.BindRes(bfMinus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bfMinus, Button.BorderBrushProperty, "SetBtnBorder");
             bfMinus.Padding = new Thickness(7, 2, 7, 2);
-            bfMinus.Content = new TextBlock { Text = "−", Foreground = HexBrush("#FAF6F2"), FontSize = 12 };
-            txtPomoFocusSettingVal = new TextBlock { Text = pomoFocusMinutes + unitStr, Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(7, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
-            Button bfPlus = CreateStyledIconButton("#221C18", "#4A3C34", L("Odak süresini artır (+5 dk)", "Increase focus (+5m)"));
+            bfMinus.Content = Program.BindRes(new TextBlock { Text = "−", FontSize = 12 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtPomoFocusSettingVal = Program.BindRes(new TextBlock { Text = pomoFocusMinutes + unitStr, FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(7, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Button bfPlus = CreateStyledIconButton("Transparent", "Transparent", L("Odak süresini artır (+5 dk)", "Increase focus (+5m)"));
+            Program.BindRes(bfPlus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bfPlus, Button.BorderBrushProperty, "SetBtnBorder");
             bfPlus.Padding = new Thickness(7, 2, 7, 2);
-            bfPlus.Content = new TextBlock { Text = "+", Foreground = HexBrush("#FAF6F2"), FontSize = 12 };
+            bfPlus.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 12 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             bfMinus.Click += (s, e) => AdjustPomodoroSettings(-5, 0);
             bfPlus.Click += (s, e) => AdjustPomodoroSettings(5, 0);
             fAdj.Children.Add(bfMinus); fAdj.Children.Add(txtPomoFocusSettingVal); fAdj.Children.Add(bfPlus);
@@ -15949,14 +17214,18 @@ namespace OpenWidget
             pomoRow.Children.Add(fAdj);
 
             StackPanel bAdj = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
-            bAdj.Children.Add(new TextBlock { Text = L("Mola:", "Break:"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
-            Button bbMinus = CreateStyledIconButton("#221C18", "#4A3C34", L("Mola süresini azalt (-1 dk)", "Decrease break (-1m)"));
+            bAdj.Children.Add(Program.BindRes(new TextBlock { Text = L("Mola:", "Break:"), FontSize = 11.5, Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary"));
+            Button bbMinus = CreateStyledIconButton("Transparent", "Transparent", L("Mola süresini azalt (-1 dk)", "Decrease break (-1m)"));
+            Program.BindRes(bbMinus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bbMinus, Button.BorderBrushProperty, "SetBtnBorder");
             bbMinus.Padding = new Thickness(7, 2, 7, 2);
-            bbMinus.Content = new TextBlock { Text = "−", Foreground = HexBrush("#FAF6F2"), FontSize = 12 };
-            txtPomoBreakSettingVal = new TextBlock { Text = pomoBreakMinutes + unitStr, Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(7, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center };
-            Button bbPlus = CreateStyledIconButton("#221C18", "#4A3C34", L("Mola süresini artır (+1 dk)", "Increase break (+1m)"));
+            bbMinus.Content = Program.BindRes(new TextBlock { Text = "−", FontSize = 12 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            txtPomoBreakSettingVal = Program.BindRes(new TextBlock { Text = pomoBreakMinutes + unitStr, FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(7, 0, 7, 0), VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            Button bbPlus = CreateStyledIconButton("Transparent", "Transparent", L("Mola süresini artır (+1 dk)", "Increase break (+1m)"));
+            Program.BindRes(bbPlus, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(bbPlus, Button.BorderBrushProperty, "SetBtnBorder");
             bbPlus.Padding = new Thickness(7, 2, 7, 2);
-            bbPlus.Content = new TextBlock { Text = "+", Foreground = HexBrush("#FAF6F2"), FontSize = 12 };
+            bbPlus.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 12 }, TextBlock.ForegroundProperty, "AppTextPrimary");
             bbMinus.Click += (s, e) => AdjustPomodoroSettings(0, -1);
             bbPlus.Click += (s, e) => AdjustPomodoroSettings(0, 1);
             bAdj.Children.Add(bbMinus); bAdj.Children.Add(txtPomoBreakSettingVal); bAdj.Children.Add(bbPlus);
@@ -15970,10 +17239,12 @@ namespace OpenWidget
             {
                 int pf = pPresets[pi, 0];
                 int pb = pPresets[pi, 1];
-                Button bp = CreateStretchSettingsButton("#26201D", "#3E322B", pf + " / " + pb);
+                Button bp = CreateStretchSettingsButton("Transparent", "Transparent", pf + " / " + pb);
+                Program.BindRes(bp, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(bp, Button.BorderBrushProperty, "SetBtnBorder");
                 bp.Padding = new Thickness(6, 4, 6, 4);
                 bp.Margin = new Thickness(pi == 0 ? 0 : 3, 0, pi == 3 ? 0 : 3, 0);
-                bp.Content = new TextBlock { Text = pf + "/" + pb, Foreground = HexBrush("#D7CBC2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+                bp.Content = Program.BindRes(new TextBlock { Text = pf + "/" + pb, FontSize = 10.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary");
                 bp.Click += (s, e) =>
                 {
                     pomoFocusMinutes = pf;
@@ -15998,28 +17269,26 @@ namespace OpenWidget
             previewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             previewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            Border stackedPreviewBox = new Border
+            Border stackedPreviewBox = Program.BindRes(new Border
             {
                 Width = 28,
                 Height = 28,
                 CornerRadius = new CornerRadius(6),
-                BorderBrush = HexBrush("#5E5047"),
                 BorderThickness = new Thickness(1),
                 Background = BuildStackedHourBrush(7200, 7200, 7200, 28800),
                 Margin = new Thickness(0, 0, 10, 0),
                 ToolTip = L("Örnek: 2s Ders (%20) + 2s İş (%20) + 2s Oyun (%20) + %40 Default (8s PC %100 doygunluk)", "Example: 2h Study (20%) + 2h Work (20%) + 2h Gaming (20%) + 40% Default (8h PC 100% saturation)")
-            };
+            }, Border.BorderBrushProperty, "SetCardBorder");
             Grid.SetColumn(stackedPreviewBox, 0);
             previewRow.Children.Add(stackedPreviewBox);
 
-            TextBlock txtPreviewHint = new TextBlock
+            TextBlock txtPreviewHint = Program.BindRes(new TextBlock
             {
                 Text = L("Önizleme (2s Ders + 2s İş + 2s Oyun + %40 Default; 8s PC = %100 doygunluk)", "Preview (2h Study + 2h Work + 2h Gaming + 40% Default; 8h PC = 100% saturation)"),
-                Foreground = HexBrush("#B8A99E"),
                 FontSize = 10.5,
                 VerticalAlignment = VerticalAlignment.Center,
                 TextWrapping = TextWrapping.Wrap
-            };
+            }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(txtPreviewHint, 1);
             previewRow.Children.Add(txtPreviewHint);
             colorStack.Children.Add(previewRow);
@@ -16045,7 +17314,7 @@ namespace OpenWidget
 
             Action<string, string[], List<Border>, Func<string>, Action<string>> buildColorPickerGroup = (label, presets, list, getHex, setHex) =>
             {
-                colorStack.Children.Add(new TextBlock { Text = label, Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 4, 0, 5) });
+                colorStack.Children.Add(Program.BindRes(new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 4, 0, 5) }, TextBlock.ForegroundProperty, "AppTextPrimary"));
                 Grid row = new Grid { Margin = new Thickness(0, 0, 0, 6) };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -16078,26 +17347,39 @@ namespace OpenWidget
                 Grid.SetColumn(ug, 0);
                 row.Children.Add(ug);
 
-                Button btnPick = CreateStyledIconButton("#2A221E", "#4A3C34", L("Özel renk seç", "Pick custom color"));
+                Button btnPick = CreateStyledIconButton("Transparent", "Transparent", L("Özel renk seç", "Pick custom color"));
+                Program.BindRes(btnPick, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(btnPick, Button.BorderBrushProperty, "SetBtnBorder");
                 btnPick.Margin = new Thickness(8, 0, 0, 0);
                 btnPick.Padding = new Thickness(8, 4, 8, 4);
-                btnPick.Content = new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5 };
+                btnPick.Content = Program.BindRes(new TextBlock { Text = L("🎨 Seç...", "🎨 Pick..."), FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextPrimary");
                 btnPick.Click += (s, e) =>
                 {
-                    Color cur = ParseColor(getHex());
-                    using (var dlg = new System.Windows.Forms.ColorDialog())
-                    {
-                        dlg.FullOpen = true;
-                        dlg.AnyColor = true;
-                        dlg.Color = System.Drawing.Color.FromArgb(cur.R, cur.G, cur.B);
-                        if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                    string prevHex = getHex();
+                    Program.ShowCustomColorPicker(
+                        timerSettingsWindow,
+                        IsEn,
+                        label,
+                        prevHex,
+                        (hex) =>
                         {
-                            string hex = string.Format("#{0:X2}{1:X2}{2:X2}", dlg.Color.R, dlg.Color.G, dlg.Color.B);
                             setHex(hex);
                             foreach (Border b in list) b.BorderThickness = new Thickness(0.6);
                             applyTimerCustomColors();
-                        }
-                    }
+                        },
+                        (liveHex) =>
+                        {
+                            setHex(liveHex);
+                            stackedPreviewBox.Background = BuildStackedHourBrush(7200, 7200, 7200, 28800);
+                            if (timerStudyStatBar != null) timerStudyStatBar.Background = BuildSplitBrush(timerStudyColorHex, timerWorkColorHex, true);
+                            if (timerGameStatBar != null) timerGameStatBar.Background = HexBrush(timerGameColorHex);
+                        },
+                        () =>
+                        {
+                            setHex(prevHex);
+                            applyTimerCustomColors();
+                        },
+                        ShowToast);
                 };
                 Grid.SetColumn(btnPick, 1);
                 row.Children.Add(btnPick);
@@ -16112,7 +17394,6 @@ namespace OpenWidget
             refreshTimerSettingsPreviewAction = () =>
             {
                 stackedPreviewBox.Background = BuildStackedHourBrush(7200, 7200, 7200, 28800);
-                card.BorderBrush = HexBrush(accentColorHex);
             };
 
             card.Child = rootLayout;
@@ -16159,12 +17440,12 @@ namespace OpenWidget
             Border outerCard = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                Background = HexBrush("#F71B1613"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.5),
                 Padding = new Thickness(16, 13, 16, 14),
                 Margin = new Thickness(8)
             };
+            Program.BindRes(outerCard, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(outerCard, Border.BorderBrushProperty, "SetAccentBorder");
             outerCard.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.70 };
 
             Grid root = new Grid();
@@ -16185,14 +17466,16 @@ namespace OpenWidget
             hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel hdrLeft = new StackPanel();
-            hdrLeft.Children.Add(new TextBlock { Text = L("📊 Günlere Detaylı Bakış", "📊 Detailed Day Breakdown"), Foreground = HexBrush("#FAF6F2"), FontSize = 15, FontWeight = FontWeights.Bold });
-            hdrLeft.Children.Add(new TextBlock { Text = L("İstediğin günün karesine tıklayarak o günkü çalışma ve oyun detaylarını görüntüle", "Click any square to inspect study, PC & per-game breakdown for that day"), Foreground = HexBrush("#9E8E82"), FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) });
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock { Text = L("📊 Günlere Detaylı Bakış", "📊 Detailed Day Breakdown"), FontSize = 15, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock { Text = L("İstediğin günün karesine tıklayarak o günkü çalışma ve oyun detaylarını görüntüle", "Click any square to inspect study, PC & per-game breakdown for that day"), FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(hdrLeft, 0);
             hdr.Children.Add(hdrLeft);
 
-            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat", "Close"));
+            Button btnClose = CreateStyledIconButton("Transparent", "Transparent", L("Kapat", "Close"));
+            Program.BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
             btnClose.Padding = new Thickness(9, 4, 9, 4);
-            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnClose.Click += (s, e) => timerDetailedWindow.Close();
             Grid.SetColumn(btnClose, 1);
             hdr.Children.Add(btnClose);
@@ -16208,28 +17491,26 @@ namespace OpenWidget
             Border weekSummaryBadge = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = HexBrush("#1E1815"),
-                BorderBrush = HexBrush("#382E28"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(11, 7, 11, 7)
             };
+            Program.BindRes(weekSummaryBadge, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(weekSummaryBadge, Border.BorderBrushProperty, "SetCardBorder");
             StackPanel weekSumStack = new StackPanel();
-            weekSumStack.Children.Add(new TextBlock
+            weekSumStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("📅 Bu Hafta", "📅 This Week"),
-                Foreground = HexBrush(accentColorHex),
                 FontSize = 10,
                 FontWeight = FontWeights.Bold
-            });
-            TextBlock txtWeekSummaryVal = new TextBlock
+            }, TextBlock.ForegroundProperty, "AppAccentFg"));
+            TextBlock txtWeekSummaryVal = Program.BindRes(new TextBlock
             {
                 Text = "",
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 2, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             weekSumStack.Children.Add(txtWeekSummaryVal);
             weekSummaryBadge.Child = weekSumStack;
             Grid.SetColumn(weekSummaryBadge, 0);
@@ -16238,28 +17519,26 @@ namespace OpenWidget
             Border monthSummaryBadge = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = HexBrush("#1E1815"),
-                BorderBrush = HexBrush("#382E28"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(11, 7, 11, 7)
             };
+            Program.BindRes(monthSummaryBadge, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(monthSummaryBadge, Border.BorderBrushProperty, "SetCardBorder");
             StackPanel monthSumStack = new StackPanel();
-            monthSumStack.Children.Add(new TextBlock
+            monthSumStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("🗓 Bu Ay", "🗓 This Month"),
-                Foreground = HexBrush(accentColorHex),
                 FontSize = 10,
                 FontWeight = FontWeights.Bold
-            });
-            TextBlock txtMonthSummaryVal = new TextBlock
+            }, TextBlock.ForegroundProperty, "AppAccentFg"));
+            TextBlock txtMonthSummaryVal = Program.BindRes(new TextBlock
             {
                 Text = "",
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Margin = new Thickness(0, 2, 0, 0)
-            };
+            }, TextBlock.ForegroundProperty, "AppTextPrimary");
             monthSumStack.Children.Add(txtMonthSummaryVal);
             monthSummaryBadge.Child = monthSumStack;
             Grid.SetColumn(monthSummaryBadge, 2);
@@ -16271,12 +17550,12 @@ namespace OpenWidget
             Border hmContainer = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush("#1E1815"),
-                BorderBrush = HexBrush("#382E28"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8),
                 Margin = new Thickness(0, 0, 0, 10)
             };
+            Program.BindRes(hmContainer, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(hmContainer, Border.BorderBrushProperty, "SetCardBorder");
             Canvas detailCanvas = new Canvas { Width = 626, Height = 102, ClipToBounds = true };
             hmContainer.Child = detailCanvas;
             Grid.SetRow(hmContainer, 2);
@@ -16290,11 +17569,11 @@ namespace OpenWidget
             Border leftDetailCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush("#1E1815"),
-                BorderBrush = HexBrush("#3A2F29"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(12, 10, 12, 10)
             };
+            Program.BindRes(leftDetailCard, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(leftDetailCard, Border.BorderBrushProperty, "SetCardBorder");
             StackPanel leftDetailStack = new StackPanel();
 
             Grid dateHdrGrid = new Grid { Margin = new Thickness(0, 0, 0, 10) };
@@ -16303,19 +17582,21 @@ namespace OpenWidget
 
             StackPanel dateTextStack = new StackPanel();
             StackPanel dowRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            TextBlock txtSelDow = new TextBlock { Foreground = HexBrush(accentColorHex), FontSize = 10.5, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center };
-            Button btnManualAdd = CreateStyledIconButton("#2E2520", accentColorHex, L("Bu güne manuel süre ekle", "Add manual time to this day"));
+            TextBlock txtSelDow = Program.BindRes(new TextBlock { FontSize = 10.5, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppAccentFg");
+            Button btnManualAdd = CreateStyledIconButton("Transparent", "Transparent", L("Bu güne manuel süre ekle", "Add manual time to this day"));
+            Program.BindRes(btnManualAdd, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnManualAdd, Button.BorderBrushProperty, "SetAccentBorder");
             btnManualAdd.Width = 20;
             btnManualAdd.Height = 18;
             btnManualAdd.Margin = new Thickness(6, 0, 0, 0);
             btnManualAdd.Padding = new Thickness(0);
-            btnManualAdd.Content = new TextBlock { Text = "+", Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -1.5, 0, 0) };
+            btnManualAdd.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 11.5, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -1.5, 0, 0) }, TextBlock.ForegroundProperty, "AppAccentFg");
             dowRow.Children.Add(txtSelDow);
             dowRow.Children.Add(btnManualAdd);
 
             StackPanel dayMonthRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, -1, 0, 0) };
-            TextBlock txtSelDayNum = new TextBlock { Foreground = HexBrush("#FAF6F2"), FontSize = 23, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 7, 0) };
-            TextBlock txtSelMonthYear = new TextBlock { Foreground = HexBrush("#B8A99E"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 4) };
+            TextBlock txtSelDayNum = Program.BindRes(new TextBlock { FontSize = 23, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 0, 7, 0) }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            TextBlock txtSelMonthYear = Program.BindRes(new TextBlock { FontSize = 11.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 4) }, TextBlock.ForegroundProperty, "AppTextMuted");
             dayMonthRow.Children.Add(txtSelDayNum);
             dayMonthRow.Children.Add(txtSelMonthYear);
             dateTextStack.Children.Add(dowRow);
@@ -16323,15 +17604,14 @@ namespace OpenWidget
             Grid.SetColumn(dateTextStack, 0);
             dateHdrGrid.Children.Add(dateTextStack);
 
-            Border detailPreviewSwatch = new Border
+            Border detailPreviewSwatch = Program.BindRes(new Border
             {
                 Width = 34,
                 Height = 34,
                 CornerRadius = new CornerRadius(7),
-                BorderBrush = HexBrush("#5E5047"),
                 BorderThickness = new Thickness(1.2),
                 VerticalAlignment = VerticalAlignment.Center
-            };
+            }, Border.BorderBrushProperty, "SetCardBorder");
             Grid.SetColumn(detailPreviewSwatch, 1);
             dateHdrGrid.Children.Add(detailPreviewSwatch);
             leftDetailStack.Children.Add(dateHdrGrid);
@@ -16349,11 +17629,11 @@ namespace OpenWidget
             Border rightGamesCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
-                Background = HexBrush("#1E1815"),
-                BorderBrush = HexBrush("#3A2F29"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(12, 10, 12, 10)
             };
+            Program.BindRes(rightGamesCard, Border.BackgroundProperty, "SetCardBg");
+            Program.BindRes(rightGamesCard, Border.BorderBrushProperty, "SetCardBorder");
             Grid rightGamesLayout = new Grid();
             rightGamesLayout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             rightGamesLayout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -16362,13 +17642,15 @@ namespace OpenWidget
             gamesHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             gamesHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             gamesHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            gamesHdr.Children.Add(new TextBlock { Text = L("🎮 Oyunlar & Günlük", "🎮 Games & Journal"), Foreground = HexBrush("#FAF6F2"), FontSize = 12, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center });
-            TextBlock txtGamesBadge = new TextBlock { Foreground = HexBrush("#9E8E82"), FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            gamesHdr.Children.Add(Program.BindRes(new TextBlock { Text = L("🎮 Oyunlar & Günlük", "🎮 Games & Journal"), FontSize = 12, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            TextBlock txtGamesBadge = Program.BindRes(new TextBlock { FontSize = 10.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) }, TextBlock.ForegroundProperty, "AppTextMuted");
             Grid.SetColumn(txtGamesBadge, 1);
             gamesHdr.Children.Add(txtGamesBadge);
-            Button btnDayNoteEdit = CreateStyledIconButton("#2E2520", "#4A3C34", L("Seçili gün için günlük notu ekle / düzenle", "Add / edit journal note for selected day"));
+            Button btnDayNoteEdit = CreateStyledIconButton("Transparent", "Transparent", L("Seçili gün için günlük notu ekle / düzenle", "Add / edit journal note for selected day"));
+            Program.BindRes(btnDayNoteEdit, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnDayNoteEdit, Button.BorderBrushProperty, "SetBtnBorder");
             btnDayNoteEdit.Padding = new Thickness(6, 2, 6, 2);
-            btnDayNoteEdit.Content = new TextBlock { Text = "📝+", Foreground = HexBrush("#FAF6F2"), FontSize = 10, FontWeight = FontWeights.Bold };
+            btnDayNoteEdit.Content = Program.BindRes(new TextBlock { Text = "📝+", FontSize = 10, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnDayNoteEdit.Click += (s, e) => OpenDailyJournalWindow(selectedDate);
             Grid.SetColumn(btnDayNoteEdit, 2);
             gamesHdr.Children.Add(btnDayNoteEdit);
@@ -16406,9 +17688,6 @@ namespace OpenWidget
                     ? new string[] { "", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" }
                     : new string[] { "", "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık" };
 
-                outerCard.BorderBrush = HexBrush(accentColorHex);
-                txtSelDow.Text = daysUpper[(int)selectedDate.DayOfWeek];
-                txtSelDow.Foreground = HexBrush(accentColorHex);
                 txtSelDayNum.Text = selectedDate.Day.ToString();
                 txtSelMonthYear.Text = months[selectedDate.Month] + " " + selectedDate.Year;
 
@@ -16476,10 +17755,12 @@ namespace OpenWidget
                     L("İş", "Work"), FormatDurationLocalized(wk),
                     L("Oyun", "Gaming"), FormatDurationLocalized(gm));
 
-                btnDayNoteEdit.BorderBrush = HexBrush(string.IsNullOrEmpty(dayNote) ? "#4A3C34" : accentColorHex);
+                Program.BindRes(btnDayNoteEdit, Button.BorderBrushProperty, string.IsNullOrEmpty(dayNote) ? "SetBtnBorder" : "SetAccentBorder");
                 TextBlock noteBtnTb = btnDayNoteEdit.Content as TextBlock;
                 if (noteBtnTb != null) noteBtnTb.Text = string.IsNullOrEmpty(dayNote) ? "📝+" : "📝";
 
+                Brush selCellBrush = Program.GetAppBrush("AppTextPrimary", "#FFFAF9F7");
+                Brush todayCellBrush = Program.GetAppBrush("AppTextMuted", "#77B0B5BF");
                 for (int ci = 0; ci < detailCells.Count; ci++)
                 {
                     Border c = detailCells[ci];
@@ -16489,12 +17770,12 @@ namespace OpenWidget
                         c.Background = GetHeatmapCellBrush(dt);
                         if (dt == selectedDate)
                         {
-                            c.BorderBrush = HexBrush("#FAF6F2");
+                            c.BorderBrush = selCellBrush;
                             c.BorderThickness = new Thickness(1.6);
                         }
                         else if (dt == DateTime.Today)
                         {
-                            c.BorderBrush = HexBrush("#77FAF6F2");
+                            c.BorderBrush = todayCellBrush;
                             c.BorderThickness = new Thickness(1.0);
                         }
                         else
@@ -16511,39 +17792,39 @@ namespace OpenWidget
                     Border noteCard = new Border
                     {
                         CornerRadius = new CornerRadius(8),
-                        Background = HexBrush("#2A211C"),
-                        BorderBrush = HexBrush(accentColorHex),
                         BorderThickness = new Thickness(1),
                         Padding = new Thickness(10, 7, 10, 8),
                         Margin = new Thickness(0, 0, 0, 7)
                     };
+                    Program.BindRes(noteCard, Border.BackgroundProperty, "SetActiveCardBg");
+                    Program.BindRes(noteCard, Border.BorderBrushProperty, "SetAccentBorder");
                     StackPanel ns = new StackPanel();
                     Grid nh = new Grid { Margin = new Thickness(0, 0, 0, 4) };
                     nh.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     nh.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    nh.Children.Add(new TextBlock
+                    nh.Children.Add(Program.BindRes(new TextBlock
                     {
                         Text = L("📝 Günlük", "📝 Journal"),
-                        Foreground = HexBrush(accentColorHex),
                         FontSize = 11,
                         FontWeight = FontWeights.Bold,
                         VerticalAlignment = VerticalAlignment.Center
-                    });
-                    Button btnEditInline = CreateStyledIconButton("#38281E", "#4A3C34", L("Günlüğü düzenle", "Edit journal note"));
+                    }, TextBlock.ForegroundProperty, "AppAccentFg"));
+                    Button btnEditInline = CreateStyledIconButton("Transparent", "Transparent", L("Günlüğü düzenle", "Edit journal note"));
+                    Program.BindRes(btnEditInline, Button.BackgroundProperty, "SetBtnBg");
+                    Program.BindRes(btnEditInline, Button.BorderBrushProperty, "SetBtnBorder");
                     btnEditInline.Padding = new Thickness(6, 1, 6, 1);
-                    btnEditInline.Content = new TextBlock { Text = L("Düzenle", "Edit"), Foreground = HexBrush("#D7CBC2"), FontSize = 9.5 };
+                    btnEditInline.Content = Program.BindRes(new TextBlock { Text = L("Düzenle", "Edit"), FontSize = 9.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
                     btnEditInline.Click += (s, e) => OpenDailyJournalWindow(selectedDate);
                     Grid.SetColumn(btnEditInline, 1);
                     nh.Children.Add(btnEditInline);
                     ns.Children.Add(nh);
-                    ns.Children.Add(new TextBlock
+                    ns.Children.Add(Program.BindRes(new TextBlock
                     {
                         Text = dayNote,
-                        Foreground = HexBrush("#FAF6F2"),
                         FontSize = 11,
                         TextWrapping = TextWrapping.Wrap,
                         LineHeight = 16
-                    });
+                    }, TextBlock.ForegroundProperty, "AppTextPrimary"));
                     noteCard.Child = ns;
                     gamesListPanel.Children.Add(noteCard);
                 }
@@ -16596,25 +17877,23 @@ namespace OpenWidget
                         Grid.SetColumn(dot, 0);
                         tRow.Children.Add(dot);
 
-                        TextBlock tbText = new TextBlock
+                        TextBlock tbText = Program.BindRes(new TextBlock
                         {
                             Text = tItem.Text ?? "",
-                            Foreground = HexBrush("#FAF6F2"),
                             FontSize = 11,
                             TextWrapping = TextWrapping.Wrap,
                             VerticalAlignment = VerticalAlignment.Center
-                        };
+                        }, TextBlock.ForegroundProperty, "AppTextPrimary");
                         Grid.SetColumn(tbText, 1);
                         tRow.Children.Add(tbText);
 
-                        TextBlock tbTime = new TextBlock
+                        TextBlock tbTime = Program.BindRes(new TextBlock
                         {
                             Text = timeStr,
-                            Foreground = HexBrush("#9E8E82"),
                             FontSize = 9.5,
                             VerticalAlignment = VerticalAlignment.Center,
                             Margin = new Thickness(8, 0, 0, 0)
-                        };
+                        }, TextBlock.ForegroundProperty, "AppTextMuted");
                         Grid.SetColumn(tbTime, 2);
                         tRow.Children.Add(tbTime);
 
@@ -16660,31 +17939,29 @@ namespace OpenWidget
                         Border emptyBox = new Border
                         {
                             CornerRadius = new CornerRadius(9),
-                            Background = HexBrush("#161210"),
-                            BorderBrush = HexBrush("#2C2420"),
                             BorderThickness = new Thickness(1),
                             Padding = new Thickness(12, 18, 12, 18),
                             Margin = new Thickness(0, 6, 0, 0)
                         };
-                        emptyBox.Child = new TextBlock
+                        Program.BindRes(emptyBox, Border.BackgroundProperty, "SetInputBg");
+                        Program.BindRes(emptyBox, Border.BorderBrushProperty, "SetCardBorder");
+                        emptyBox.Child = Program.BindRes(new TextBlock
                         {
                             Text = L("Bu tarihte kaydedilmiş oyun, günlük notu veya tamamlanan görev bulunmuyor.", "No games, journal note, or completed tasks recorded on this date."),
-                            Foreground = HexBrush("#8E7F74"),
                             FontSize = 11.5,
                             HorizontalAlignment = HorizontalAlignment.Center,
                             TextWrapping = TextWrapping.Wrap
-                        };
+                        }, TextBlock.ForegroundProperty, "AppTextDim");
                         gamesListPanel.Children.Add(emptyBox);
                     }
                     else
                     {
-                        gamesListPanel.Children.Add(new TextBlock
+                        gamesListPanel.Children.Add(Program.BindRes(new TextBlock
                         {
                             Text = L("Bu tarihte kaydedilmiş bir oyun bulunmuyor.", "No games recorded on this date."),
-                            Foreground = HexBrush("#8E7F74"),
                             FontSize = 10.5,
                             Margin = new Thickness(2, 2, 2, 0)
-                        });
+                        }, TextBlock.ForegroundProperty, "AppTextDim"));
                     }
                 }
                 else
@@ -16703,44 +17980,41 @@ namespace OpenWidget
                         Border rowCard = new Border
                         {
                             CornerRadius = new CornerRadius(8),
-                            Background = HexBrush("#26201C"),
-                            BorderBrush = HexBrush("#362C26"),
                             BorderThickness = new Thickness(1),
                             Padding = new Thickness(10, 7, 10, 7),
                             Margin = new Thickness(0, 0, 0, 6)
                         };
+                        Program.BindRes(rowCard, Border.BackgroundProperty, "SetCardBg");
+                        Program.BindRes(rowCard, Border.BorderBrushProperty, "SetCardBorder");
                         StackPanel rs = new StackPanel();
                         Grid topLine = new Grid();
                         topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                         topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                        topLine.Children.Add(new TextBlock
+                        topLine.Children.Add(Program.BindRes(new TextBlock
                         {
                             Text = "🎮 " + gItem.Key,
-                            Foreground = HexBrush("#FAF6F2"),
                             FontSize = 11.5,
                             FontWeight = FontWeights.SemiBold,
                             TextTrimming = TextTrimming.CharacterEllipsis
-                        });
-                        TextBlock durTb = new TextBlock
+                        }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+                        TextBlock durTb = Program.BindRes(new TextBlock
                         {
                             Text = string.Format("{0}  ({1}%)", FormatDurationLocalized(gItem.Value), pct),
-                            Foreground = HexBrush("#C7B9AE"),
                             FontSize = 11,
                             FontWeight = FontWeights.Bold,
                             Margin = new Thickness(8, 0, 0, 0)
-                        };
+                        }, TextBlock.ForegroundProperty, "AppTextSecondary");
                         Grid.SetColumn(durTb, 1);
                         topLine.Children.Add(durTb);
                         rs.Children.Add(topLine);
 
-                        Border track = new Border
+                        Border track = Program.BindRes(new Border
                         {
                             Height = 4,
                             CornerRadius = new CornerRadius(2),
-                            Background = HexBrush("#181412"),
                             Margin = new Thickness(0, 5, 0, 0),
                             HorizontalAlignment = HorizontalAlignment.Stretch
-                        };
+                        }, Border.BackgroundProperty, "AppTrackBg");
                         Border fill = new Border
                         {
                             Height = 4,
@@ -16790,7 +18064,7 @@ namespace OpenWidget
                 {
                     lastMonthLbl = mLblIdx;
                     lastLblX = x;
-                    TextBlock mLbl = new TextBlock { Text = shortMonths[mLblIdx], Foreground = HexBrush("#9E8E82"), FontSize = 9.5, FontWeight = FontWeights.SemiBold };
+                    TextBlock mLbl = Program.BindRes(new TextBlock { Text = shortMonths[mLblIdx], FontSize = 9.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextMuted");
                     Canvas.SetLeft(mLbl, x);
                     Canvas.SetTop(mLbl, 0);
                     detailCanvas.Children.Add(mLbl);
@@ -16831,7 +18105,7 @@ namespace OpenWidget
             Border manualAddOverlay = new Border
             {
                 Visibility = Visibility.Collapsed,
-                Background = HexBrush("#B80E0B09"),
+                Background = HexBrush("#B80A0A0D"),
                 CornerRadius = new CornerRadius(11)
             };
             Panel.SetZIndex(manualAddOverlay, 25);
@@ -16842,11 +18116,11 @@ namespace OpenWidget
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
                 CornerRadius = new CornerRadius(13),
-                Background = HexBrush("#FA201916"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.4),
                 Padding = new Thickness(16, 14, 16, 14)
             };
+            Program.BindRes(manualModalCard, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(manualModalCard, Border.BorderBrushProperty, "SetAccentBorder");
             manualModalCard.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 20, Opacity = 0.8 };
 
             StackPanel mStack = new StackPanel();
@@ -16855,44 +18129,46 @@ namespace OpenWidget
             mHdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel mTitles = new StackPanel();
-            mTitles.Children.Add(new TextBlock { Text = L("➕ Manuel Süre Ekle", "➕ Add Manual Time"), Foreground = HexBrush("#FAF6F2"), FontSize = 13.5, FontWeight = FontWeights.Bold });
-            TextBlock txtManualDateSub = new TextBlock { Text = "", Foreground = HexBrush("#B8A99E"), FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) };
+            mTitles.Children.Add(Program.BindRes(new TextBlock { Text = L("➕ Manuel Süre Ekle", "➕ Add Manual Time"), FontSize = 13.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            TextBlock txtManualDateSub = Program.BindRes(new TextBlock { Text = "", FontSize = 10.5, Margin = new Thickness(0, 1, 0, 0) }, TextBlock.ForegroundProperty, "AppTextMuted");
             mTitles.Children.Add(txtManualDateSub);
             Grid.SetColumn(mTitles, 0);
             mHdr.Children.Add(mTitles);
 
-            Button btnCloseManual = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat", "Close"));
+            Button btnCloseManual = CreateStyledIconButton("Transparent", "Transparent", L("Kapat", "Close"));
+            Program.BindRes(btnCloseManual, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnCloseManual, Button.BorderBrushProperty, "SetBtnBorder");
             btnCloseManual.Padding = new Thickness(7, 2, 7, 2);
             btnCloseManual.VerticalAlignment = VerticalAlignment.Top;
-            btnCloseManual.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11 };
+            btnCloseManual.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnCloseManual.Click += (s, e) => manualAddOverlay.Visibility = Visibility.Collapsed;
             Grid.SetColumn(btnCloseManual, 1);
             mHdr.Children.Add(btnCloseManual);
             mStack.Children.Add(mHdr);
 
             UniformGrid catSwitch = new UniformGrid { Columns = 4, Margin = new Thickness(0, 0, 0, 10) };
-            Button btnCatStudy = CreateStretchSettingsButton("#2A221E", timerStudyColorHex, L("Ders kategorisine ekle", "Add to Study"));
+            Button btnCatStudy = CreateStretchSettingsButton("Transparent", "Transparent", L("Ders kategorisine ekle", "Add to Study"));
             btnCatStudy.Margin = new Thickness(0, 0, 2, 0);
             btnCatStudy.Padding = new Thickness(4, 6, 4, 6);
-            TextBlock lblCatStudy = new TextBlock { Text = L("📚 Ders", "📚 Study"), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            TextBlock lblCatStudy = new TextBlock { Text = L("📚 Ders", "📚 Study"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
             btnCatStudy.Content = lblCatStudy;
 
-            Button btnCatWork = CreateStretchSettingsButton("#1D1815", "#3A2F29", L("İş kategorisine ekle", "Add to Work"));
+            Button btnCatWork = CreateStretchSettingsButton("Transparent", "Transparent", L("İş kategorisine ekle", "Add to Work"));
             btnCatWork.Margin = new Thickness(2, 0, 2, 0);
             btnCatWork.Padding = new Thickness(4, 6, 4, 6);
-            TextBlock lblCatWork = new TextBlock { Text = L("💼 İş", "💼 Work"), Foreground = HexBrush("#9E8E82"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            TextBlock lblCatWork = new TextBlock { Text = L("💼 İş", "💼 Work"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
             btnCatWork.Content = lblCatWork;
 
-            Button btnCatGame = CreateStretchSettingsButton("#1D1815", "#3A2F29", L("Oyun kategorisine ekle", "Add to Gaming"));
+            Button btnCatGame = CreateStretchSettingsButton("Transparent", "Transparent", L("Oyun kategorisine ekle", "Add to Gaming"));
             btnCatGame.Margin = new Thickness(2, 0, 2, 0);
             btnCatGame.Padding = new Thickness(4, 6, 4, 6);
-            TextBlock lblCatGame = new TextBlock { Text = L("🎮 Oyun", "🎮 Gaming"), Foreground = HexBrush("#9E8E82"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            TextBlock lblCatGame = new TextBlock { Text = L("🎮 Oyun", "🎮 Gaming"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
             btnCatGame.Content = lblCatGame;
 
-            Button btnCatPc = CreateStretchSettingsButton("#1D1815", "#3A2F29", L("Default PC açık kalma süresine ekle", "Add to PC Uptime (Default)"));
+            Button btnCatPc = CreateStretchSettingsButton("Transparent", "Transparent", L("Default PC açık kalma süresine ekle", "Add to PC Uptime (Default)"));
             btnCatPc.Margin = new Thickness(2, 0, 0, 0);
             btnCatPc.Padding = new Thickness(4, 6, 4, 6);
-            TextBlock lblCatPc = new TextBlock { Text = L("🖥 PC Açık", "🖥 PC Uptime"), Foreground = HexBrush("#9E8E82"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            TextBlock lblCatPc = new TextBlock { Text = L("🖥 PC Açık", "🖥 PC Uptime"), FontSize = 10.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
             btnCatPc.Content = lblCatPc;
 
             catSwitch.Children.Add(btnCatStudy);
@@ -16902,38 +18178,35 @@ namespace OpenWidget
             mStack.Children.Add(catSwitch);
 
             StackPanel gameNamePanel = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 10) };
-            gameNamePanel.Children.Add(new TextBlock { Text = L("Oyun Adı (isteğe bağlı)", "Game Name (optional)"), Foreground = HexBrush("#B8A99E"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) });
-            TextBox txtManualGameName = new TextBox
+            gameNamePanel.Children.Add(Program.BindRes(new TextBlock { Text = L("Oyun Adı (isteğe bağlı)", "Game Name (optional)"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            TextBox txtManualGameName = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = "",
-                Background = HexBrush("#161210"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 11.5,
                 ToolTip = L("Örn: VALORANT, Fortnite, Xero (boş bırakılırsa Manuel Oyun sayılır)", "e.g. VALORANT, Fortnite, Xero (defaults to Manual Gaming if empty)")
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             gameNamePanel.Children.Add(txtManualGameName);
             mStack.Children.Add(gameNamePanel);
 
             Action syncCatUi = () =>
             {
-                btnCatStudy.Background = HexBrush(manualAddCategory == 0 ? "#2A221E" : "#1D1815");
-                btnCatStudy.BorderBrush = HexBrush(manualAddCategory == 0 ? timerStudyColorHex : "#3A2F29");
-                lblCatStudy.Foreground = HexBrush(manualAddCategory == 0 ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnCatStudy, Button.BackgroundProperty, manualAddCategory == 0 ? "SetActiveBtnBg" : "SetBtnBg");
+                if (manualAddCategory == 0) btnCatStudy.BorderBrush = HexBrush(timerStudyColorHex); else Program.BindRes(btnCatStudy, Button.BorderBrushProperty, "SetBtnBorder");
+                Program.BindRes(lblCatStudy, TextBlock.ForegroundProperty, manualAddCategory == 0 ? "AppTextPrimary" : "AppTextMuted");
 
-                btnCatWork.Background = HexBrush(manualAddCategory == 1 ? "#2A221E" : "#1D1815");
-                btnCatWork.BorderBrush = HexBrush(manualAddCategory == 1 ? timerWorkColorHex : "#3A2F29");
-                lblCatWork.Foreground = HexBrush(manualAddCategory == 1 ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnCatWork, Button.BackgroundProperty, manualAddCategory == 1 ? "SetActiveBtnBg" : "SetBtnBg");
+                if (manualAddCategory == 1) btnCatWork.BorderBrush = HexBrush(timerWorkColorHex); else Program.BindRes(btnCatWork, Button.BorderBrushProperty, "SetBtnBorder");
+                Program.BindRes(lblCatWork, TextBlock.ForegroundProperty, manualAddCategory == 1 ? "AppTextPrimary" : "AppTextMuted");
 
-                btnCatGame.Background = HexBrush(manualAddCategory == 2 ? "#2A221E" : "#1D1815");
-                btnCatGame.BorderBrush = HexBrush(manualAddCategory == 2 ? timerGameColorHex : "#3A2F29");
-                lblCatGame.Foreground = HexBrush(manualAddCategory == 2 ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnCatGame, Button.BackgroundProperty, manualAddCategory == 2 ? "SetActiveBtnBg" : "SetBtnBg");
+                if (manualAddCategory == 2) btnCatGame.BorderBrush = HexBrush(timerGameColorHex); else Program.BindRes(btnCatGame, Button.BorderBrushProperty, "SetBtnBorder");
+                Program.BindRes(lblCatGame, TextBlock.ForegroundProperty, manualAddCategory == 2 ? "AppTextPrimary" : "AppTextMuted");
 
-                btnCatPc.Background = HexBrush(manualAddCategory == 3 ? "#2A221E" : "#1D1815");
-                btnCatPc.BorderBrush = HexBrush(manualAddCategory == 3 ? accentColorHex : "#3A2F29");
-                lblCatPc.Foreground = HexBrush(manualAddCategory == 3 ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnCatPc, Button.BackgroundProperty, manualAddCategory == 3 ? "SetActiveBtnBg" : "SetBtnBg");
+                if (manualAddCategory == 3) btnCatPc.BorderBrush = HexBrush(accentColorHex); else Program.BindRes(btnCatPc, Button.BorderBrushProperty, "SetBtnBorder");
+                Program.BindRes(lblCatPc, TextBlock.ForegroundProperty, manualAddCategory == 3 ? "AppTextPrimary" : "AppTextMuted");
 
                 gameNamePanel.Visibility = manualAddCategory == 2 ? Visibility.Visible : Visibility.Collapsed;
             };
@@ -16948,35 +18221,29 @@ namespace OpenWidget
             hmInputs.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             StackPanel hCol = new StackPanel();
-            hCol.Children.Add(new TextBlock { Text = L("Saat", "Hours"), Foreground = HexBrush("#B8A99E"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) });
-            TextBox txtManualHours = new TextBox
+            hCol.Children.Add(Program.BindRes(new TextBlock { Text = L("Saat", "Hours"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            TextBox txtManualHours = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = "0",
-                Background = HexBrush("#161210"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             hCol.Children.Add(txtManualHours);
             Grid.SetColumn(hCol, 0);
             hmInputs.Children.Add(hCol);
 
             StackPanel mCol = new StackPanel();
-            mCol.Children.Add(new TextBlock { Text = L("Dakika", "Minutes"), Foreground = HexBrush("#B8A99E"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) });
-            TextBox txtManualMins = new TextBox
+            mCol.Children.Add(Program.BindRes(new TextBlock { Text = L("Dakika", "Minutes"), FontSize = 10.5, Margin = new Thickness(0, 0, 0, 4) }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            TextBox txtManualMins = Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = "30",
-                Background = HexBrush("#161210"),
-                Foreground = HexBrush("#FAF6F2"),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(8, 5, 8, 5),
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold
-            };
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.BorderBrushProperty, "SetBtnBorder");
             mCol.Children.Add(txtManualMins);
             Grid.SetColumn(mCol, 2);
             hmInputs.Children.Add(mCol);
@@ -16991,10 +18258,12 @@ namespace OpenWidget
             {
                 int ch = chipVals[qi, 0];
                 int cm = chipVals[qi, 1];
-                Button qBtn = CreateStretchSettingsButton("#26201D", "#3E322B", chipLbls[qi]);
+                Button qBtn = CreateStretchSettingsButton("Transparent", "Transparent", chipLbls[qi]);
+                Program.BindRes(qBtn, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(qBtn, Button.BorderBrushProperty, "SetBtnBorder");
                 qBtn.Padding = new Thickness(4, 4, 4, 4);
                 qBtn.Margin = new Thickness(qi == 0 ? 0 : 2, 0, qi == 3 ? 0 : 2, 0);
-                qBtn.Content = new TextBlock { Text = chipLbls[qi], Foreground = HexBrush("#D7CBC2"), FontSize = 10, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+                qBtn.Content = Program.BindRes(new TextBlock { Text = chipLbls[qi], FontSize = 10, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary");
                 qBtn.Click += (s, e) =>
                 {
                     txtManualHours.Text = ch.ToString();
@@ -17009,16 +18278,20 @@ namespace OpenWidget
             footerBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
             footerBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.3, GridUnitType.Star) });
 
-            Button btnCancelManual = CreateStretchSettingsButton("#26201D", "#463932", L("Vazgeç", "Cancel"));
+            Button btnCancelManual = CreateStretchSettingsButton("Transparent", "Transparent", L("Vazgeç", "Cancel"));
+            Program.BindRes(btnCancelManual, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnCancelManual, Button.BorderBrushProperty, "SetBtnBorder");
             btnCancelManual.Padding = new Thickness(8, 7, 8, 7);
-            btnCancelManual.Content = new TextBlock { Text = L("İptal", "Cancel"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center };
+            btnCancelManual.Content = Program.BindRes(new TextBlock { Text = L("İptal", "Cancel"), FontSize = 11.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnCancelManual.Click += (s, e) => manualAddOverlay.Visibility = Visibility.Collapsed;
             Grid.SetColumn(btnCancelManual, 0);
             footerBtns.Children.Add(btnCancelManual);
 
-            Button btnConfirmManual = CreateStretchSettingsButton("#38281E", accentColorHex, L("Seçili güne süreyi ekle", "Add time to selected day"));
+            Button btnConfirmManual = CreateStretchSettingsButton("Transparent", "Transparent", L("Seçili güne süreyi ekle", "Add time to selected day"));
+            Program.BindRes(btnConfirmManual, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnConfirmManual, Button.BorderBrushProperty, "SetAccentBorder");
             btnConfirmManual.Padding = new Thickness(8, 7, 8, 7);
-            btnConfirmManual.Content = new TextBlock { Text = L("✓ Ekle", "✓ Add"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
+            btnConfirmManual.Content = Program.BindRes(new TextBlock { Text = L("✓ Ekle", "✓ Add"), FontSize = 11.5, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnConfirmManual.Click += (s, e) =>
             {
                 int hrs = 0, mins = 0;
@@ -17087,9 +18360,6 @@ namespace OpenWidget
                     ? new string[] { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
                     : new string[] { "Pazar", "Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi" };
                 txtManualDateSub.Text = string.Format("{0} {1} {2} {3}", selectedDate.Day, monthsFull[selectedDate.Month], selectedDate.Year, daysFull[(int)selectedDate.DayOfWeek]);
-                btnManualAdd.BorderBrush = HexBrush(accentColorHex);
-                manualModalCard.BorderBrush = HexBrush(accentColorHex);
-                btnConfirmManual.BorderBrush = HexBrush(accentColorHex);
                 syncCatUi();
                 manualAddOverlay.Visibility = Visibility.Visible;
                 txtManualMins.Focus();
@@ -17392,21 +18662,23 @@ namespace OpenWidget
             Border menuCard = new Border
             {
                 CornerRadius = new CornerRadius(10),
-                Background = HexBrush("#F51D1815"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(6),
                 Margin = new Thickness(4)
             };
+            Program.BindRes(menuCard, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(menuCard, Border.BorderBrushProperty, "SetAccentBorder");
             menuCard.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 12, Opacity = 0.65 };
 
             StackPanel stack = new StackPanel { MinWidth = 175 };
 
-            Button btnAddTodo = CreateStretchSettingsButton("#2A221D", "#3E322B", L("Öncelikli yeni yapılacak görev ekle", "Add a new prioritized to-do task"));
+            Button btnAddTodo = CreateStretchSettingsButton("Transparent", "Transparent", L("Öncelikli yeni yapılacak görev ekle", "Add a new prioritized to-do task"));
+            Program.BindRes(btnAddTodo, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnAddTodo, Button.BorderBrushProperty, "SetBtnBorder");
             btnAddTodo.Padding = new Thickness(9, 6, 9, 6);
             btnAddTodo.Margin = new Thickness(0, 0, 0, 4);
             btnAddTodo.HorizontalContentAlignment = HorizontalAlignment.Left;
-            btnAddTodo.Content = new TextBlock { Text = L("✓ Yeni Görev Ekle (To-Do)", "✓ Add New Task (To-Do)"), Foreground = HexBrush("#FAF6F2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnAddTodo.Content = Program.BindRes(new TextBlock { Text = L("✓ Yeni Görev Ekle (To-Do)", "✓ Add New Task (To-Do)"), FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             btnAddTodo.Click += (s, e) =>
             {
                 timerQuickAddPopup.IsOpen = false;
@@ -17414,10 +18686,12 @@ namespace OpenWidget
             };
             stack.Children.Add(btnAddTodo);
 
-            Button btnAddJournal = CreateStretchSettingsButton("#241E1A", "#3E322B", L("Bugün için günlük notu ekle / düzenle", "Add / edit today's daily journal note"));
+            Button btnAddJournal = CreateStretchSettingsButton("Transparent", "Transparent", L("Bugün için günlük notu ekle / düzenle", "Add / edit today's daily journal note"));
+            Program.BindRes(btnAddJournal, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnAddJournal, Button.BorderBrushProperty, "SetBtnBorder");
             btnAddJournal.Padding = new Thickness(9, 6, 9, 6);
             btnAddJournal.HorizontalContentAlignment = HorizontalAlignment.Left;
-            btnAddJournal.Content = new TextBlock { Text = L("📝 Bugüne Günlük Notu", "📝 Today's Daily Journal"), Foreground = HexBrush("#D7CBC2"), FontSize = 11, FontWeight = FontWeights.SemiBold };
+            btnAddJournal.Content = Program.BindRes(new TextBlock { Text = L("📝 Bugüne Günlük Notu", "📝 Today's Daily Journal"), FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnAddJournal.Click += (s, e) =>
             {
                 timerQuickAddPopup.IsOpen = false;
@@ -17584,56 +18858,58 @@ namespace OpenWidget
             hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(new TextBlock
+            titleStack.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("✓ Yapılacaklar", "✓ To-Do List"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 11.5,
                 FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(0, 0, 6, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
 
-            Border badgeBg = new Border
+            todoBadgeBg = new Border
             {
                 CornerRadius = new CornerRadius(8),
-                Background = HexBrush("#2A221D"),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(6, 1, 6, 1),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            txtTodoCountBadge = new TextBlock
+            Program.BindRes(todoBadgeBg, Border.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(todoBadgeBg, Border.BorderBrushProperty, "AppSubBtnBorder");
+            txtTodoCountBadge = Program.BindRes(new TextBlock
             {
                 Text = "0",
-                Foreground = HexBrush(accentColorHex),
                 FontSize = 9.5,
                 FontWeight = FontWeights.Bold
-            };
-            badgeBg.Child = txtTodoCountBadge;
-            titleStack.Children.Add(badgeBg);
+            }, TextBlock.ForegroundProperty, "AppAccentFg");
+            todoBadgeBg.Child = txtTodoCountBadge;
+            titleStack.Children.Add(todoBadgeBg);
             Grid.SetColumn(titleStack, 0);
             hdr.Children.Add(titleStack);
 
             StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Tag = "Interactive" };
 
-            Button btnTodoQuickAdd = CreateStyledIconButton("#26201D", "Transparent", L("Yeni Görev Ekle", "Add New Task"));
+            Button btnTodoQuickAdd = CreateStyledIconButton("Transparent", "Transparent", L("Yeni Görev Ekle", "Add New Task"));
+            Program.BindRes(btnTodoQuickAdd, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnTodoQuickAdd, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnTodoQuickAdd.Width = 22;
             btnTodoQuickAdd.Height = 22;
             btnTodoQuickAdd.Margin = new Thickness(0, 0, 3, 0);
-            btnTodoQuickAdd.Content = new TextBlock { Text = "+", Foreground = HexBrush(accentColorHex), FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) };
+            btnTodoQuickAdd.Content = Program.BindRes(new TextBlock { Text = "+", FontSize = 13, FontWeight = FontWeights.Bold, Margin = new Thickness(0, -2, 0, 0) }, TextBlock.ForegroundProperty, "AppAccentFg");
             btnTodoQuickAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
             rightBtns.Children.Add(btnTodoQuickAdd);
 
-            Button btnTodoHistory = CreateStyledIconButton("#26201D", "Transparent", L("Tamamlanan Görev Geçmişi", "Completed Task History"));
+            Button btnTodoHistory = CreateStyledIconButton("Transparent", "Transparent", L("Tamamlanan Görev Geçmişi", "Completed Task History"));
+            Program.BindRes(btnTodoHistory, Button.BackgroundProperty, "AppSubBtnBg");
+            Program.BindRes(btnTodoHistory, Button.BorderBrushProperty, "AppSubBtnBorder");
             btnTodoHistory.Width = 22;
             btnTodoHistory.Height = 22;
             btnTodoHistory.Margin = new Thickness(0, 0, 3, 0);
-            btnTodoHistory.Content = new TextBlock { Text = "🕒", Foreground = HexBrush("#C7B9AE"), FontSize = 10.5 };
+            btnTodoHistory.Content = Program.BindRes(new TextBlock { Text = "🕒", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnTodoHistory.Click += (s, e) => OpenTodoEditorWindow(null, 1);
             rightBtns.Children.Add(btnTodoHistory);
 
-            btnTodoLockDrag = CreateStyledIconButton("#26201D", "Transparent", L("Sabit / Taşınabilir Modu Değiştir", "Toggle Fixed / Draggable Mode"));
+            btnTodoLockDrag = CreateStyledIconButton("Transparent", "Transparent", L("Sabit / Taşınabilir Modu Değiştir", "Toggle Fixed / Draggable Mode"));
             btnTodoLockDrag.Width = 22;
             btnTodoLockDrag.Height = 22;
             btnTodoLockDrag.Click += (s, e) => ToggleDraggableMode();
@@ -17665,7 +18941,7 @@ namespace OpenWidget
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, -8, -4),
                 Visibility = isDraggable ? Visibility.Visible : Visibility.Collapsed,
-                Child = new TextBlock { Text = "◢", FontSize = 9, Foreground = HexBrush("#8C7A6B") }
+                Child = Program.BindRes(new TextBlock { Text = "◢", FontSize = 9 }, TextBlock.ForegroundProperty, "AppAccentFg")
             };
             Grid.SetRow(todoResizeGrip, 1);
             rootGrid.Children.Add(todoResizeGrip);
@@ -17680,11 +18956,11 @@ namespace OpenWidget
             if (todoOuterBorder == null) return;
             try
             {
-                Color accent = ParseColor(accentColorHex);
+                Color surface = GetSurfaceTintColor();
                 byte mainAlpha = (byte)Math.Round((bgOpacityPercent / 100.0) * 255.0);
-                Color darkTop = BlendColors(Color.FromRgb(22, 19, 17), accent, 0.08, mainAlpha);
-                Color darkBottom = BlendColors(Color.FromRgb(28, 24, 21), accent, 0.12, mainAlpha);
-                Color outerBorderCol = BlendColors(Color.FromRgb(56, 48, 42), accent, 0.35, 220);
+                Color darkTop = BlendColors(Color.FromRgb(18, 18, 21), surface, 0.09, mainAlpha);
+                Color darkBottom = BlendColors(Color.FromRgb(23, 23, 27), surface, 0.13, mainAlpha);
+                Color outerBorderCol = BlendColors(Color.FromRgb(46, 46, 52), surface, 0.35, 220);
 
                 LinearGradientBrush grad = new LinearGradientBrush(darkTop, darkBottom, new Point(0, 0), new Point(0, 1));
                 grad.Freeze();
@@ -17694,7 +18970,6 @@ namespace OpenWidget
                 ob.Freeze();
                 todoOuterBorder.BorderBrush = ob;
 
-                if (txtTodoCountBadge != null) txtTodoCountBadge.Foreground = HexBrush(accentColorHex);
                 if (todoListScroll != null) ApplyThinDarkScrollBarStyle(todoListScroll);
                 RebuildTodoWidgetList();
             }
@@ -17772,33 +19047,34 @@ namespace OpenWidget
 
                 if (active.Count == 0)
                 {
-                    Border emptyCard = new Border
+                    todoEmptyCard = new Border
                     {
                         CornerRadius = new CornerRadius(9),
-                        Background = HexBrush("#66221C18"),
-                        BorderBrush = HexBrush("#362C26"),
                         BorderThickness = new Thickness(1),
                         Padding = new Thickness(10, 12, 10, 12),
                         Tag = "Interactive"
                     };
+                    Program.BindRes(todoEmptyCard, Border.BackgroundProperty, "SetCardBg");
+                    Program.BindRes(todoEmptyCard, Border.BorderBrushProperty, "SetCardBorder");
                     Grid eg = new Grid();
                     eg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     eg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    eg.Children.Add(new TextBlock
+                    eg.Children.Add(Program.BindRes(new TextBlock
                     {
                         Text = L("Her şey tamam ✓", "All caught up ✓"),
-                        Foreground = HexBrush("#9E8E82"),
                         FontSize = 11.5,
                         VerticalAlignment = VerticalAlignment.Center
-                    });
-                    Button btnEmptyAdd = CreateStyledIconButton("#38281E", accentColorHex, L("Yeni görev ekle", "Add new task"));
+                    }, TextBlock.ForegroundProperty, "AppTextMuted"));
+                    Button btnEmptyAdd = CreateStyledIconButton("Transparent", "Transparent", L("Yeni görev ekle", "Add new task"));
+                    Program.BindRes(btnEmptyAdd, Button.BackgroundProperty, "SetActiveBtnBg");
+                    Program.BindRes(btnEmptyAdd, Button.BorderBrushProperty, "SetAccentBorder");
                     btnEmptyAdd.Padding = new Thickness(9, 4, 9, 4);
-                    btnEmptyAdd.Content = new TextBlock { Text = L("+ Görev", "+ Task"), Foreground = HexBrush("#FAF6F2"), FontSize = 10.5, FontWeight = FontWeights.SemiBold };
+                    btnEmptyAdd.Content = Program.BindRes(new TextBlock { Text = L("+ Görev", "+ Task"), FontSize = 10.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
                     btnEmptyAdd.Click += (s, e) => OpenTodoEditorWindow(null, 0);
                     Grid.SetColumn(btnEmptyAdd, 1);
                     eg.Children.Add(btnEmptyAdd);
-                    emptyCard.Child = eg;
-                    todoListPanel.Children.Add(emptyCard);
+                    todoEmptyCard.Child = eg;
+                    todoListPanel.Children.Add(todoEmptyCard);
                     FitTodoHeightToContent();
                     return;
                 }
@@ -17817,8 +19093,8 @@ namespace OpenWidget
                     Border rowCard = new Border
                     {
                         CornerRadius = new CornerRadius(9),
-                        Background = new SolidColorBrush(BlendColors(Color.FromRgb(34, 29, 26), priCol, 0.14, cardAlpha)),
-                        BorderBrush = new SolidColorBrush(BlendColors(Color.FromRgb(64, 54, 48), priCol, 0.42, 180)),
+                        Background = MakeFrozenBrush(BlendColors(Color.FromRgb(28, 28, 32), priCol, 0.14, cardAlpha)),
+                        BorderBrush = MakeFrozenBrush(BlendColors(Color.FromRgb(56, 56, 64), priCol, 0.42, 180)),
                         BorderThickness = new Thickness(1),
                         Padding = new Thickness(8, 7, 7, 7),
                         Margin = new Thickness(0, 0, 0, i == active.Count - 1 ? 0 : 6),
@@ -17852,12 +19128,12 @@ namespace OpenWidget
                         Margin = new Thickness(0, 1, 8, 0),
                         VerticalAlignment = VerticalAlignment.Top,
                         Cursor = Cursors.Hand,
-                        Background = HexBrush("#1C1714"),
                         BorderBrush = priBrush,
                         BorderThickness = new Thickness(1.5),
                         ToolTip = L("Tamamlandı olarak işaretle", "Mark as completed"),
                         Tag = "Interactive"
                     };
+                    Program.BindRes(btnDone, Button.BackgroundProperty, "SetInputBg");
                     ControlTemplate chkTpl = new ControlTemplate(typeof(Button));
                     FrameworkElementFactory bdFact = new FrameworkElementFactory(typeof(Border));
                     bdFact.SetValue(Border.CornerRadiusProperty, new CornerRadius(9));
@@ -17887,23 +19163,22 @@ namespace OpenWidget
                     };
                     btnDone.MouseLeave += (s, e) =>
                     {
-                        btnDone.Background = HexBrush("#1C1714");
+                        Program.BindRes(btnDone, Button.BackgroundProperty, "SetInputBg");
                         chkGlyph.Text = "";
                     };
                     btnDone.Click += (s, e) => CompleteTodoItem(item);
                     Grid.SetColumn(btnDone, 1);
                     rowGrid.Children.Add(btnDone);
 
-                    TextBlock txtTask = new TextBlock
+                    TextBlock txtTask = Program.BindRes(new TextBlock
                     {
                         Text = item.Text ?? "",
-                        Foreground = HexBrush("#FAF6F2"),
                         FontSize = 11.5,
                         FontWeight = FontWeights.Medium,
                         TextWrapping = TextWrapping.Wrap,
                         VerticalAlignment = VerticalAlignment.Center,
                         Margin = new Thickness(0, 0, 4, 0)
-                    };
+                    }, TextBlock.ForegroundProperty, "AppTextPrimary");
                     Grid.SetColumn(txtTask, 2);
                     rowGrid.Children.Add(txtTask);
 
@@ -17912,7 +19187,7 @@ namespace OpenWidget
                     btnEdit.Width = 19;
                     btnEdit.Height = 19;
                     btnEdit.Padding = new Thickness(0);
-                    btnEdit.Content = new TextBlock { Text = "✎", Foreground = HexBrush("#A8988C"), FontSize = 10.5 };
+                    btnEdit.Content = Program.BindRes(new TextBlock { Text = "✎", FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextMuted");
                     btnEdit.Click += (s, e) => OpenTodoEditorWindow(item, 0);
                     actBtns.Children.Add(btnEdit);
 
@@ -17920,7 +19195,7 @@ namespace OpenWidget
                     btnDel.Width = 19;
                     btnDel.Height = 19;
                     btnDel.Padding = new Thickness(0);
-                    btnDel.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#9E8E82"), FontSize = 10 };
+                    btnDel.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 10 }, TextBlock.ForegroundProperty, "AppTextDim");
                     btnDel.Click += (s, e) => DeleteTodoItem(item);
                     actBtns.Children.Add(btnDel);
 
@@ -17970,12 +19245,12 @@ namespace OpenWidget
             Border card = new Border
             {
                 CornerRadius = new CornerRadius(15),
-                Background = HexBrush("#F71B1613"),
-                BorderBrush = HexBrush(accentColorHex),
                 BorderThickness = new Thickness(1.5),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(8)
             };
+            Program.BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
             card.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 16, Opacity = 0.72 };
 
             Grid root = new Grid();
@@ -17995,27 +19270,27 @@ namespace OpenWidget
             hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             StackPanel hdrLeft = new StackPanel();
-            hdrLeft.Children.Add(new TextBlock
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = isEditMode ? L("✎ Görevi Düzenle", "✎ Edit Task") : L("✓ Yapılacaklar (To-Do)", "✓ To-Do List"),
-                Foreground = HexBrush("#FAF6F2"),
                 FontSize = 14.5,
                 FontWeight = FontWeights.Bold
-            });
-            hdrLeft.Children.Add(new TextBlock
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            hdrLeft.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Öncelik sırasına göre düzenli listele ve tamamlananları arşivle", "Organize tasks by priority tier and archive completed items"),
-                Foreground = HexBrush("#9E8E82"),
                 FontSize = 10.5,
                 Margin = new Thickness(0, 1, 0, 0)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextMuted"));
             Grid.SetColumn(hdrLeft, 0);
             hdr.Children.Add(hdrLeft);
 
-            Button btnClose = CreateStyledIconButton("#2E2520", "#4A3C34", L("Kapat (Esc)", "Close (Esc)"));
+            Button btnClose = CreateStyledIconButton("Transparent", "Transparent", L("Kapat (Esc)", "Close (Esc)"));
+            Program.BindRes(btnClose, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnClose, Button.BorderBrushProperty, "SetBtnBorder");
             btnClose.Padding = new Thickness(9, 4, 9, 4);
             btnClose.VerticalAlignment = VerticalAlignment.Top;
-            btnClose.Content = new TextBlock { Text = "✕", Foreground = HexBrush("#C7B9AE"), FontSize = 11.5 };
+            btnClose.Content = Program.BindRes(new TextBlock { Text = "✕", FontSize = 11.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnClose.Click += (s, e) => todoEditorWindow.Close();
             Grid.SetColumn(btnClose, 1);
             hdr.Children.Add(btnClose);
@@ -18023,14 +19298,14 @@ namespace OpenWidget
             root.Children.Add(hdr);
 
             UniformGrid tabBar = new UniformGrid { Columns = isEditMode ? 1 : 2, Margin = new Thickness(0, 0, 0, 10) };
-            Button btnTabEdit = CreateStretchSettingsButton("#26201D", "#3E322B", L("Yeni görev ekle", "Add new task"));
+            Button btnTabEdit = CreateStretchSettingsButton("Transparent", "Transparent", L("Yeni görev ekle", "Add new task"));
             btnTabEdit.Padding = new Thickness(8, 6, 8, 6);
             btnTabEdit.Margin = new Thickness(0, 0, isEditMode ? 0 : 4, 0);
             TextBlock tbTabEdit = new TextBlock { Text = isEditMode ? L("✎ Görevi Düzenle", "✎ Edit Task") : L("➕ Görev Ekle", "➕ Add Task"), FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
             btnTabEdit.Content = tbTabEdit;
             tabBar.Children.Add(btnTabEdit);
 
-            Button btnTabHistory = CreateStretchSettingsButton("#26201D", "#3E322B", L("Tamamlanan görev geçmişi ve geri alma", "Completed task archive & undo"));
+            Button btnTabHistory = CreateStretchSettingsButton("Transparent", "Transparent", L("Tamamlanan görev geçmişi ve geri alma", "Completed task archive & undo"));
             btnTabHistory.Padding = new Thickness(8, 6, 8, 6);
             btnTabHistory.Margin = new Thickness(4, 0, 0, 0);
             TextBlock tbTabHistory = new TextBlock { Text = L("✅ Tamamlananlar", "✅ Completed"), FontSize = 11, FontWeight = FontWeights.Bold, HorizontalAlignment = HorizontalAlignment.Center };
@@ -18048,42 +19323,36 @@ namespace OpenWidget
             formPanel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             StackPanel formFields = new StackPanel();
-            formFields.Children.Add(new TextBlock
+            formFields.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Yapılacak Görev", "Task Description"),
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 5)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextSecondary"));
 
             Grid txtHost = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            TextBox txtTaskInput = new TextBox
+            TextBox txtTaskInput = Program.BindRes(Program.BindRes(Program.BindRes(Program.BindRes(new TextBox
             {
                 Text = isEditMode ? (editItem.Text ?? "") : "",
                 Height = 68,
                 AcceptsReturn = false,
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                Background = HexBrush("#161210"),
-                Foreground = HexBrush("#FAF6F2"),
-                CaretBrush = HexBrush(accentColorHex),
-                BorderBrush = HexBrush("#463932"),
                 BorderThickness = new Thickness(1),
                 Padding = new Thickness(10, 8, 10, 8),
                 FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Top
-            };
-            TextBlock txtPlaceholder = new TextBlock
+            }, TextBox.BackgroundProperty, "SetInputBg"), TextBox.ForegroundProperty, "AppTextPrimary"), TextBox.CaretBrushProperty, "AppAccentFg"), TextBox.BorderBrushProperty, "SetBtnBorder");
+            TextBlock txtPlaceholder = Program.BindRes(new TextBlock
             {
                 Text = L("Ne yapman gerekiyor? (Enter ile kaydet, Esc ile kapat)", "What do you need to do? (Enter to save, Esc to close)"),
-                Foreground = HexBrush("#6E6057"),
                 FontSize = 11.5,
                 Margin = new Thickness(12, 9, 12, 9),
                 IsHitTestVisible = false,
                 TextWrapping = TextWrapping.Wrap,
                 Visibility = string.IsNullOrEmpty(txtTaskInput.Text) ? Visibility.Visible : Visibility.Collapsed
-            };
+            }, TextBlock.ForegroundProperty, "AppTextDim");
             txtTaskInput.TextChanged += (s, e) =>
             {
                 txtPlaceholder.Visibility = string.IsNullOrEmpty(txtTaskInput.Text) ? Visibility.Visible : Visibility.Collapsed;
@@ -18092,14 +19361,13 @@ namespace OpenWidget
             txtHost.Children.Add(txtPlaceholder);
             formFields.Children.Add(txtHost);
 
-            formFields.Children.Add(new TextBlock
+            formFields.Children.Add(Program.BindRes(new TextBlock
             {
                 Text = L("Önemlilik Derecesi", "Priority Tier"),
-                Foreground = HexBrush("#C7B9AE"),
                 FontSize = 11,
                 FontWeight = FontWeights.SemiBold,
                 Margin = new Thickness(0, 0, 0, 6)
-            });
+            }, TextBlock.ForegroundProperty, "AppTextSecondary"));
 
             UniformGrid priGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 8) };
             Button[] priBtns = new Button[3];
@@ -18135,7 +19403,7 @@ namespace OpenWidget
                 topLine.Children.Add(dot);
                 topLine.Children.Add(pTitle);
                 ps.Children.Add(topLine);
-                ps.Children.Add(new TextBlock { Text = priSubs[idx], Foreground = HexBrush("#8E7F74"), FontSize = 9.5, Margin = new Thickness(15, 2, 0, 0) });
+                ps.Children.Add(Program.BindRes(new TextBlock { Text = priSubs[idx], FontSize = 9.5, Margin = new Thickness(15, 2, 0, 0) }, TextBlock.ForegroundProperty, "AppTextDim"));
 
                 pb.Content = ps;
                 priDots[pi] = dot;
@@ -18157,9 +19425,10 @@ namespace OpenWidget
                     SolidColorBrush dotBr = new SolidColorBrush(pc);
                     dotBr.Freeze();
                     priDots[pi].Background = dotBr;
-                    priBtns[pi].Background = new SolidColorBrush(BlendColors(Color.FromRgb(26, 21, 18), pc, sel ? 0.25 : 0.06, 240));
-                    priBtns[pi].BorderBrush = sel ? dotBr : HexBrush("#3A2F29");
-                    priTitles[pi].Foreground = HexBrush(sel ? "#FAF6F2" : "#C7B9AE");
+                    priBtns[pi].Background = MakeFrozenBrush(BlendColors(Color.FromRgb(24, 24, 28), pc, sel ? 0.25 : 0.06, 240));
+                    if (sel) priBtns[pi].BorderBrush = dotBr;
+                    else Program.BindRes(priBtns[pi], Button.BorderBrushProperty, "SetBtnBorder");
+                    Program.BindRes(priTitles[pi], TextBlock.ForegroundProperty, sel ? "AppTextPrimary" : "AppTextSecondary");
                 }
             };
             for (int pi = 0; pi < 3; pi++)
@@ -18192,17 +19461,21 @@ namespace OpenWidget
             Grid.SetColumn(btnDel, 0);
             formFooter.Children.Add(btnDel);
 
-            Button btnCancel = CreateStyledIconButton("#26201D", "#463932", L("İptal", "Cancel"));
+            Button btnCancel = CreateStyledIconButton("Transparent", "Transparent", L("İptal", "Cancel"));
+            Program.BindRes(btnCancel, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnCancel, Button.BorderBrushProperty, "SetBtnBorder");
             btnCancel.Padding = new Thickness(12, 6, 12, 6);
             btnCancel.Margin = new Thickness(0, 0, 8, 0);
-            btnCancel.Content = new TextBlock { Text = L("İptal", "Cancel"), Foreground = HexBrush("#C7B9AE"), FontSize = 11.5, FontWeight = FontWeights.SemiBold };
+            btnCancel.Content = Program.BindRes(new TextBlock { Text = L("İptal", "Cancel"), FontSize = 11.5, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextSecondary");
             btnCancel.Click += (s, e) => todoEditorWindow.Close();
             Grid.SetColumn(btnCancel, 2);
             formFooter.Children.Add(btnCancel);
 
-            Button btnSave = CreateStyledIconButton("#38281E", accentColorHex, L("Görevi kaydet (Enter)", "Save task (Enter)"));
+            Button btnSave = CreateStyledIconButton("Transparent", "Transparent", L("Görevi kaydet (Enter)", "Save task (Enter)"));
+            Program.BindRes(btnSave, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnSave, Button.BorderBrushProperty, "SetAccentBorder");
             btnSave.Padding = new Thickness(14, 6, 14, 6);
-            btnSave.Content = new TextBlock { Text = isEditMode ? L("✓ Güncelle", "✓ Update") : L("✓ Ekle", "✓ Add"), Foreground = HexBrush("#FAF6F2"), FontSize = 11.5, FontWeight = FontWeights.Bold };
+            btnSave.Content = Program.BindRes(new TextBlock { Text = isEditMode ? L("✓ Güncelle", "✓ Update") : L("✓ Ekle", "✓ Add"), FontSize = 11.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
             Grid.SetColumn(btnSave, 3);
             formFooter.Children.Add(btnSave);
 
@@ -18258,19 +19531,18 @@ namespace OpenWidget
                     Border emptyBox = new Border
                     {
                         CornerRadius = new CornerRadius(9),
-                        Background = HexBrush("#161210"),
-                        BorderBrush = HexBrush("#2C2420"),
                         BorderThickness = new Thickness(1),
                         Padding = new Thickness(14, 24, 14, 24),
                         Margin = new Thickness(0, 8, 0, 0)
                     };
-                    emptyBox.Child = new TextBlock
+                    Program.BindRes(emptyBox, Border.BackgroundProperty, "SetInputBg");
+                    Program.BindRes(emptyBox, Border.BorderBrushProperty, "SetCardBorder");
+                    emptyBox.Child = Program.BindRes(new TextBlock
                     {
                         Text = L("Henüz tamamlanmış görev bulunmuyor.", "No completed tasks yet."),
-                        Foreground = HexBrush("#8E7F74"),
                         FontSize = 11.5,
                         HorizontalAlignment = HorizontalAlignment.Center
-                    };
+                    }, TextBlock.ForegroundProperty, "AppTextDim");
                     histListPanel.Children.Add(emptyBox);
                     return;
                 }
@@ -18291,12 +19563,12 @@ namespace OpenWidget
                     Border row = new Border
                     {
                         CornerRadius = new CornerRadius(9),
-                        Background = HexBrush("#221C18"),
-                        BorderBrush = HexBrush("#362C26"),
                         BorderThickness = new Thickness(1),
                         Padding = new Thickness(10, 7, 8, 7),
                         Margin = new Thickness(0, 0, 0, 6)
                     };
+                    Program.BindRes(row, Border.BackgroundProperty, "SetCardBg");
+                    Program.BindRes(row, Border.BorderBrushProperty, "SetCardBorder");
                     Grid rg = new Grid();
                     rg.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     rg.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -18316,28 +19588,28 @@ namespace OpenWidget
                     rg.Children.Add(dot);
 
                     StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
-                    textCol.Children.Add(new TextBlock
+                    textCol.Children.Add(Program.BindRes(new TextBlock
                     {
                         Text = cItem.Text ?? "",
-                        Foreground = HexBrush("#E6DDD6"),
                         FontSize = 11.5,
                         TextWrapping = TextWrapping.Wrap
-                    });
-                    textCol.Children.Add(new TextBlock
+                    }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+                    textCol.Children.Add(Program.BindRes(new TextBlock
                     {
                         Text = string.Format("{0} • {1}", GetTodoPriorityLabel(cItem.Priority), compStr),
-                        Foreground = HexBrush("#8E7F74"),
                         FontSize = 9.5,
                         Margin = new Thickness(0, 2, 0, 0)
-                    });
+                    }, TextBlock.ForegroundProperty, "AppTextDim"));
                     Grid.SetColumn(textCol, 1);
                     rg.Children.Add(textCol);
 
                     StackPanel hBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                    Button btnUndo = CreateStyledIconButton("#2E241E", "#4A3C34", L("Görevi tekrar aktif listeye al", "Restore task to active list"));
+                    Button btnUndo = CreateStyledIconButton("Transparent", "Transparent", L("Görevi tekrar aktif listeye al", "Restore task to active list"));
+                    Program.BindRes(btnUndo, Button.BackgroundProperty, "SetBtnBg");
+                    Program.BindRes(btnUndo, Button.BorderBrushProperty, "SetBtnBorder");
                     btnUndo.Padding = new Thickness(7, 3, 7, 3);
                     btnUndo.Margin = new Thickness(0, 0, 4, 0);
-                    btnUndo.Content = new TextBlock { Text = L("↩ Geri Al", "↩ Undo"), Foreground = HexBrush("#FAF6F2"), FontSize = 10, FontWeight = FontWeights.SemiBold };
+                    btnUndo.Content = Program.BindRes(new TextBlock { Text = L("↩ Geri Al", "↩ Undo"), FontSize = 10, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
                     btnUndo.Click += (s, e) => UncompleteTodoItem(cItem);
                     hBtns.Children.Add(btnUndo);
 
@@ -18365,13 +19637,13 @@ namespace OpenWidget
                 formPanel.Visibility = onForm ? Visibility.Visible : Visibility.Collapsed;
                 histScroll.Visibility = onForm ? Visibility.Collapsed : Visibility.Visible;
 
-                btnTabEdit.Background = HexBrush(onForm ? "#38281E" : "#1D1815");
-                btnTabEdit.BorderBrush = HexBrush(onForm ? accentColorHex : "#3E322B");
-                tbTabEdit.Foreground = HexBrush(onForm ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnTabEdit, Button.BackgroundProperty, onForm ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnTabEdit, Button.BorderBrushProperty, onForm ? "SetAccentBorder" : "SetBtnBorder");
+                Program.BindRes(tbTabEdit, TextBlock.ForegroundProperty, onForm ? "AppTextPrimary" : "AppTextMuted");
 
-                btnTabHistory.Background = HexBrush(!onForm ? "#38281E" : "#1D1815");
-                btnTabHistory.BorderBrush = HexBrush(!onForm ? accentColorHex : "#3E322B");
-                tbTabHistory.Foreground = HexBrush(!onForm ? "#FAF6F2" : "#9E8E82");
+                Program.BindRes(btnTabHistory, Button.BackgroundProperty, !onForm ? "SetActiveBtnBg" : "SetBtnBg");
+                Program.BindRes(btnTabHistory, Button.BorderBrushProperty, !onForm ? "SetAccentBorder" : "SetBtnBorder");
+                Program.BindRes(tbTabHistory, TextBlock.ForegroundProperty, !onForm ? "AppTextPrimary" : "AppTextMuted");
 
                 if (onForm)
                 {
