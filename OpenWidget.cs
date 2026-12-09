@@ -3764,6 +3764,41 @@ namespace OpenWidget
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WIN32_POINT
+        {
+            public int X;
+            public int Y;
+        }
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out WIN32_POINT lpPoint);
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(WIN32_POINT pt);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(WIN32_POINT pt, uint dwFlags);
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+        private delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
+        private const uint GA_ROOT = 2;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const int DWMWA_CLOAKED = 14;
+        private const int VK_LBUTTON = 0x01;
+        private const int VK_RBUTTON = 0x02;
+        private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        private const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
+
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private const uint STILL_ACTIVE = 259;
 
@@ -3822,12 +3857,22 @@ namespace OpenWidget
         }
 
         private bool userHidden = false;
-        private bool isShowDesktopActive = false;
+        private bool isDesktopForeground = false;
+        private bool isWinDShowDesktop = false;
+        private IntPtr activeDesktopMonitor = IntPtr.Zero;
+        private bool mainDesktopElevated = false;
+        private bool calDesktopElevated = false;
+        private bool timerDesktopElevated = false;
+        private bool todoDesktopElevated = false;
+        private uint ownProcessId = 0;
+        private WinEventDelegate fgWinEventDelegate;
+        private IntPtr fgWinEventHook = IntPtr.Zero;
         private IntPtr cachedMainHwnd = IntPtr.Zero;
         private IntPtr cachedCalHwnd = IntPtr.Zero;
         private IntPtr cachedTimerHwnd = IntPtr.Zero;
         private IntPtr lastVerifiedFgHwnd = IntPtr.Zero;
         private readonly StringBuilder fgClassBuilder = new StringBuilder(64);
+        private readonly StringBuilder zWalkClassBuilder = new StringBuilder(64);
         private DispatcherTimer saveSettingsDebounceTimer;
 
         // Theme & Settings State
@@ -5052,6 +5097,13 @@ namespace OpenWidget
                 RegisterHotKey(hwnd, HOTKEY_ID_MIC, MOD_CONTROL | MOD_SHIFT, VK_M);
                 HwndSource source = HwndSource.FromHwnd(hwnd);
                 source.AddHook(WndProc);
+                try
+                {
+                    ownProcessId = (uint)Process.GetCurrentProcess().Id;
+                    fgWinEventDelegate = new WinEventDelegate(OnForegroundWindowChanged);
+                    fgWinEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, fgWinEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                }
+                catch { }
 
                 Dispatcher.BeginInvoke(new Action(() =>
                 {
@@ -5163,6 +5215,16 @@ namespace OpenWidget
                 catch { }
                 try
                 {
+                    if (fgWinEventHook != IntPtr.Zero)
+                    {
+                        UnhookWinEvent(fgWinEventHook);
+                        fgWinEventHook = IntPtr.Zero;
+                    }
+                    fgWinEventDelegate = null;
+                }
+                catch { }
+                try
+                {
                     IntPtr hwnd = new WindowInteropHelper(this).Handle;
                     RemoveClipboardFormatListener(hwnd);
                     UnregisterHotKey(hwnd, HOTKEY_ID_MIC);
@@ -5264,6 +5326,126 @@ namespace OpenWidget
             SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
 
+        private void OnForegroundWindowChanged(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+        {
+            try
+            {
+                if (!userHidden)
+                    CheckAndEnforceShowDesktopImmunity();
+            }
+            catch { }
+        }
+
+        private bool IsWidgetElevatedForDesktop(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            if (hwnd == cachedMainHwnd) return mainDesktopElevated;
+            if (hwnd == cachedCalHwnd) return calDesktopElevated;
+            if (hwnd == cachedTimerHwnd) return timerDesktopElevated;
+            if (hwnd == cachedTodoHwnd) return todoDesktopElevated;
+            return false;
+        }
+
+        private bool IsPointOnDesktopShell(WIN32_POINT pt)
+        {
+            try
+            {
+                IntPtr h = WindowFromPoint(pt);
+                if (h == IntPtr.Zero) return false;
+                IntPtr root = GetAncestor(h, GA_ROOT);
+                if (root == IntPtr.Zero) root = h;
+                zWalkClassBuilder.Length = 0;
+                GetClassName(root, zWalkClassBuilder, 64);
+                string cls = zWalkClassBuilder.ToString();
+                return cls == "Progman" || cls == "WorkerW";
+            }
+            catch { return false; }
+        }
+
+        private bool IsDesktopRaisedAboveWindow(IntPtr desktopHwnd, IntPtr widgetHwnd)
+        {
+            if (desktopHwnd == IntPtr.Zero || widgetHwnd == IntPtr.Zero || desktopHwnd == widgetHwnd) return false;
+            IntPtr cur = GetWindow(widgetHwnd, GW_HWNDPREV);
+            int steps = 0;
+            while (cur != IntPtr.Zero && steps < 512)
+            {
+                if (cur == desktopHwnd) return true;
+                cur = GetWindow(cur, GW_HWNDPREV);
+                steps++;
+            }
+            return false;
+        }
+
+        private bool HasVisibleNormalAppAboveDesktop(IntPtr desktopHwnd)
+        {
+            if (desktopHwnd == IntPtr.Zero) return false;
+            IntPtr cur = GetWindow(desktopHwnd, GW_HWNDPREV);
+            int steps = 0;
+            while (cur != IntPtr.Zero && steps < 512)
+            {
+                if (IsWindowVisible(cur) && !IsIconic(cur))
+                {
+                    int exStyle = GetWindowLong(cur, GWL_EXSTYLE);
+                    if ((exStyle & WS_EX_TOPMOST) == 0 && (exStyle & WS_EX_TOOLWINDOW) == 0)
+                    {
+                        uint pid = 0;
+                        GetWindowThreadProcessId(cur, out pid);
+                        if (pid != ownProcessId)
+                        {
+                            int cloaked = 0;
+                            bool isCloaked = (DwmGetWindowAttribute(cur, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int))) == 0 && cloaked != 0);
+                            if (!isCloaked)
+                            {
+                                MonitorDdcNative.RECT r;
+                                if (GetWindowRect(cur, out r) && (r.right - r.left) >= 60 && (r.bottom - r.top) >= 40)
+                                {
+                                    zWalkClassBuilder.Length = 0;
+                                    GetClassName(cur, zWalkClassBuilder, 64);
+                                    string cls = zWalkClassBuilder.ToString();
+                                    if (cls != "Progman" && cls != "WorkerW" && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" &&
+                                        cls != "Windows.UI.Core.CoreWindow" && cls != "DummyDWMListenerWindow" &&
+                                        cls != "EdgeUiInputTopWndClass" && cls != "NativeHWNDHost")
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = GetWindow(cur, GW_HWNDPREV);
+                steps++;
+            }
+            return false;
+        }
+
+        private bool ShouldElevateWidgetForDesktop(IntPtr wHwnd)
+        {
+            if (wHwnd == IntPtr.Zero) return false;
+            if (isWinDShowDesktop) return true;
+            if (activeDesktopMonitor == IntPtr.Zero) return false;
+            return MonitorFromWindow(wHwnd, MONITOR_DEFAULTTONEAREST) == activeDesktopMonitor;
+        }
+
+        private void SyncWidgetDesktopElevation(IntPtr wHwnd, ref bool isElevated, bool shouldElevate)
+        {
+            if (wHwnd == IntPtr.Zero)
+            {
+                isElevated = false;
+                return;
+            }
+            if (shouldElevate && !isElevated)
+            {
+                isElevated = true;
+                SetWindowPos(wHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            else if (!shouldElevate && isElevated)
+            {
+                isElevated = false;
+                SendWidgetToDesktopBottom(wHwnd);
+            }
+        }
+
         private void CheckAndEnforceShowDesktopImmunity()
         {
             UpdateTaskbarDevicesOverlayState();
@@ -5285,41 +5467,72 @@ namespace OpenWidget
                     ? (cachedTodoHwnd != IntPtr.Zero ? cachedTodoHwnd : (cachedTodoHwnd = new WindowInteropHelper(todoWindow).Handle))
                     : IntPtr.Zero;
 
+                bool anyElevated = mainDesktopElevated || calDesktopElevated || timerDesktopElevated || todoDesktopElevated;
                 IntPtr fg = GetForegroundWindow();
                 if (fg != IntPtr.Zero)
                 {
                     // Fast path: if foreground window hasn't changed and we're already in normal desktop-bottom state, skip Win32 class/z-order queries
-                    if (fg == lastVerifiedFgHwnd && !isShowDesktopActive)
+                    if (fg == lastVerifiedFgHwnd && !isDesktopForeground && !anyElevated)
                         return;
 
                     fgClassBuilder.Length = 0;
                     GetClassName(fg, fgClassBuilder, 64);
                     string cls = fgClassBuilder.ToString();
-                    // When user presses Win+D, WorkerW or Progman becomes the foreground window
+                    // WorkerW or Progman becomes foreground both on Win+D (Show Desktop) and on desktop clicks
                     if (cls == "WorkerW" || cls == "Progman")
                     {
                         lastVerifiedFgHwnd = IntPtr.Zero;
-                        if (!isShowDesktopActive)
+                        bool freshDesktopEntry = !isDesktopForeground;
+                        isDesktopForeground = true;
+
+                        if (!isWinDShowDesktop)
                         {
-                            isShowDesktopActive = true;
-                            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            if (calHwnd != IntPtr.Zero)
-                                SetWindowPos(calHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            if (timerHwnd != IntPtr.Zero)
-                                SetWindowPos(timerHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                            if (todoHwnd != IntPtr.Zero)
-                                SetWindowPos(todoHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            bool desktopAboveAnyBottomWidget =
+                                (!mainDesktopElevated && IsDesktopRaisedAboveWindow(fg, hwnd)) ||
+                                (calHwnd != IntPtr.Zero && !calDesktopElevated && IsDesktopRaisedAboveWindow(fg, calHwnd)) ||
+                                (timerHwnd != IntPtr.Zero && !timerDesktopElevated && IsDesktopRaisedAboveWindow(fg, timerHwnd)) ||
+                                (todoHwnd != IntPtr.Zero && !todoDesktopElevated && IsDesktopRaisedAboveWindow(fg, todoHwnd));
+
+                            if (desktopAboveAnyBottomWidget && !HasVisibleNormalAppAboveDesktop(fg))
+                                isWinDShowDesktop = true;
                         }
-                    }
-                    else if (fg != hwnd && fg != calHwnd && fg != timerHwnd && fg != todoHwnd && cls != "Shell_TrayWnd" && cls != "NotifyIconOverflowWindow")
-                    {
-                        if (isShowDesktopActive)
+
+                        if (!isWinDShowDesktop)
                         {
-                            isShowDesktopActive = false;
-                            SendWidgetToDesktopBottom(hwnd);
-                            if (calHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(calHwnd);
-                            if (timerHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(timerHwnd);
-                            if (todoHwnd != IntPtr.Zero) SendWidgetToDesktopBottom(todoHwnd);
+                            short lState = GetAsyncKeyState(VK_LBUTTON);
+                            short rState = GetAsyncKeyState(VK_RBUTTON);
+                            bool clickedDesktopAgain = !freshDesktopEntry && (((lState & 0x8001) != 0) || ((rState & 0x8001) != 0));
+                            if (freshDesktopEntry || clickedDesktopAgain)
+                            {
+                                WIN32_POINT pt;
+                                if (GetCursorPos(out pt) && IsPointOnDesktopShell(pt))
+                                    activeDesktopMonitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                                else if (freshDesktopEntry)
+                                    activeDesktopMonitor = IntPtr.Zero;
+                            }
+                        }
+
+                        SyncWidgetDesktopElevation(hwnd, ref mainDesktopElevated, ShouldElevateWidgetForDesktop(hwnd));
+                        SyncWidgetDesktopElevation(calHwnd, ref calDesktopElevated, ShouldElevateWidgetForDesktop(calHwnd));
+                        SyncWidgetDesktopElevation(timerHwnd, ref timerDesktopElevated, ShouldElevateWidgetForDesktop(timerHwnd));
+                        SyncWidgetDesktopElevation(todoHwnd, ref todoDesktopElevated, ShouldElevateWidgetForDesktop(todoHwnd));
+                    }
+                    else if (fg != hwnd && fg != calHwnd && fg != timerHwnd && fg != todoHwnd &&
+                             cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" && cls != "NotifyIconOverflowWindow")
+                    {
+                        if (isDesktopForeground || anyElevated)
+                        {
+                            isDesktopForeground = false;
+                            isWinDShowDesktop = false;
+                            activeDesktopMonitor = IntPtr.Zero;
+                            if (mainDesktopElevated || IsWindowAbove(hwnd, fg)) SendWidgetToDesktopBottom(hwnd);
+                            if (calHwnd != IntPtr.Zero && (calDesktopElevated || IsWindowAbove(calHwnd, fg))) SendWidgetToDesktopBottom(calHwnd);
+                            if (timerHwnd != IntPtr.Zero && (timerDesktopElevated || IsWindowAbove(timerHwnd, fg))) SendWidgetToDesktopBottom(timerHwnd);
+                            if (todoHwnd != IntPtr.Zero && (todoDesktopElevated || IsWindowAbove(todoHwnd, fg))) SendWidgetToDesktopBottom(todoHwnd);
+                            mainDesktopElevated = false;
+                            calDesktopElevated = false;
+                            timerDesktopElevated = false;
+                            todoDesktopElevated = false;
                         }
                         else
                         {
@@ -5427,7 +5640,7 @@ namespace OpenWidget
                         modified = true;
                     }
                     // Prevent mouse clicks on the widget from raising it above normal windows (browsers, apps)
-                    if (!isShowDesktopActive && (wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter == IntPtr.Zero)
+                    if (!IsWidgetElevatedForDesktop(hwnd) && (wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter == IntPtr.Zero)
                     {
                         wp.hwndInsertAfter = HWND_BOTTOM;
                         modified = true;
