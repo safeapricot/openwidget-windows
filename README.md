@@ -12,7 +12,7 @@
 
 <br />
 
-[![Download OpenWidget v3.2.1](https://img.shields.io/badge/DOWNLOAD%20v3.2.1-OpenWidget%20ZIP-E2925C?style=for-the-badge&logo=windows)](https://github.com/safeapricot/openwidget-windows/releases/download/v3.2.1/OpenWidget-v3.2.1.zip)
+[![Download OpenWidget v3.2.2](https://img.shields.io/badge/DOWNLOAD%20v3.2.2-OpenWidget%20ZIP-E2925C?style=for-the-badge&logo=windows)](https://github.com/safeapricot/openwidget-windows/releases/download/v3.2.2/OpenWidget-v3.2.2.zip)
 
 *Download the `.zip`, extract anywhere, and run **`OpenWidget.exe`**.*
 
@@ -58,7 +58,7 @@ See real-time battery percentages for your **wireless mouse, headset, keyboard, 
 
 ### Quick Start
 
-1. Download **`OpenWidget-v3.2.1.zip`** from the button above and extract it to a folder.
+1. Download **`OpenWidget-v3.2.2.zip`** from the button above and extract it to a folder.
 2. Run **`OpenWidget.exe`**, pick your language (`EN`/`TR`), location, and optional companion widgets in the Setup Wizard.
 
 <details>
@@ -82,7 +82,7 @@ See real-time battery percentages for your **wireless mouse, headset, keyboard, 
   - **Akıllı Yapılacaklar Listesi:** Aktif görev varken otomatik görünür, boşken otomatik gizlenir; özelleştirilebilir **3 öncelik seviyesi** (*Acil / Yapılacaklar / Bi ara yapılacaklar*, FIFO sıralama), tamamlananlar arşivi + **Geri Al** ve Aktivite Günlük Özeti senkronizasyonu.
   - **Aktivite Widgeti:** `Default`, otomatik oyun algılayan **Eğlence**, **Ders** (Pomodoro) ve **İş Modu** (Ders butonuna 2. tıkta açılır), başlıkta **`[+]` Günlük notu ekleme**, günlere detaylı bakışta **Haftalık & Aylık Aktivite Özeti** şeridi, manuel süre ekleme ve yıllık ısı haritası.
   - **Takvim Widget'ı:** Mini aylık takvim, günlük ajanda ve Google Takvim (`.ics`) senkronizasyonu.
-- **Kurulum:** [OpenWidget-v3.2.1.zip](https://github.com/safeapricot/openwidget-windows/releases/download/v3.2.1/OpenWidget-v3.2.1.zip) dosyasını indirip klasöre çıkarın ve `OpenWidget.exe`'yi çalıştırın.
+- **Kurulum:** [OpenWidget-v3.2.2.zip](https://github.com/safeapricot/openwidget-windows/releases/download/v3.2.2/OpenWidget-v3.2.2.zip) dosyasını indirip klasöre çıkarın ve `OpenWidget.exe`'yi çalıştırın.
 
 ---
 
