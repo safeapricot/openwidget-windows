@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -23,8 +24,8 @@ using Microsoft.Win32;
 using System.Device.Location;
 using System.Management;
 
-[assembly: System.Reflection.AssemblyVersion("3.2.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("3.2.2.0")]
+[assembly: System.Reflection.AssemblyVersion("3.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("3.3.0.0")]
 
 namespace OpenWidget
 {
@@ -114,6 +115,12 @@ namespace OpenWidget
         public bool HasBatteryPct = true;
         public bool IsCharging;
         public bool IsAsleep;
+        public string Via;
+        public string KindHint;
+        public int LeftPct = -1;
+        public int RightPct = -1;
+        public int CasePct = -1;
+        public bool IsFull;
     }
 
     // Universal Zero-Bloat Wireless Peripherals Detector & Battery Reader (HID, PnP Bluetooth/BLE, XInput, WinMM)
@@ -192,6 +199,69 @@ namespace OpenWidget
 
         [DllImport("xinput1_4.dll")]
         public static extern uint XInputGetBatteryInformation(uint dwUserIndex, byte devType, out XINPUT_BATTERY_INFORMATION pBatteryInformation);
+
+        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        public struct XINPUT_CAPABILITIES_EX
+        {
+            [FieldOffset(20)] public ushort Vid;
+            [FieldOffset(22)] public ushort Pid;
+        }
+
+        [DllImport("xinput1_4.dll", EntryPoint = "#108")]
+        public static extern uint XInputGetCapabilitiesEx(uint dwReserved, uint dwUserIndex, uint dwFlags, out XINPUT_CAPABILITIES_EX pCapabilities);
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct SOCKADDR_BTH
+        {
+            public ushort addressFamily;
+            public ulong btAddr;
+            public Guid serviceClassId;
+            public uint port;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct FD_SET_1
+        {
+            public uint fd_count;
+            public IntPtr fd0;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TIMEVAL
+        {
+            public int tv_sec;
+            public int tv_usec;
+        }
+
+        [DllImport("ws2_32.dll")]
+        public static extern int WSAStartup(ushort wVersionRequested, byte[] lpWSAData);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern IntPtr socket(int af, int type, int protocol);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int ioctlsocket(IntPtr s, int cmd, ref uint argp);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int connect(IntPtr s, ref SOCKADDR_BTH name, int namelen);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int select(int nfds, ref FD_SET_1 readfds, IntPtr writefds, IntPtr exceptfds, ref TIMEVAL timeout);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int select(int nfds, IntPtr readfds, ref FD_SET_1 writefds, IntPtr exceptfds, ref TIMEVAL timeout);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int send(IntPtr s, byte[] buf, int len, int flags);
+
+        [DllImport("ws2_32.dll", SetLastError = true)]
+        public static extern int recv(IntPtr s, byte[] buf, int len, int flags);
+
+        [DllImport("ws2_32.dll")]
+        public static extern int closesocket(IntPtr s);
+
+        [DllImport("ws2_32.dll")]
+        public static extern int WSAGetLastError();
 
         [DllImport("winmm.dll")]
         public static extern int joyGetNumDevs();
@@ -305,6 +375,9 @@ namespace OpenWidget
 
         [DllImport("kernel32.dll")]
         public static extern bool ResetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll")]
+        public static extern ulong GetTickCount64();
 
         [DllImport("combase.dll")]
         private static extern int RoInitialize(int initType);
@@ -436,6 +509,12 @@ namespace OpenWidget
                 Marshal.Copy(tx, 0, pTx, len);
                 for (int i = 0; i < len; i++) Marshal.WriteByte(pRx, i, 0);
 
+                // Arm read before writing so fast sub-millisecond HID replies are never dropped
+                NativeOverlapped ovR = new NativeOverlapped { EventHandle = evR };
+                Marshal.StructureToPtr(ovR, pOvR, false);
+                uint rBytes = 0;
+                bool readCompletedImmediately = ReadFile(hFile, pRx, (uint)len, out rBytes, pOvR);
+
                 NativeOverlapped ovW = new NativeOverlapped { EventHandle = evW };
                 Marshal.StructureToPtr(ovW, pOvW, false);
                 uint wBytes;
@@ -446,16 +525,13 @@ namespace OpenWidget
                         CancelIo(hFile);
                         uint dummyW;
                         GetOverlappedResult(hFile, pOvW, out dummyW, true);
+                        uint dummyR2;
+                        if (!readCompletedImmediately) GetOverlappedResult(hFile, pOvR, out dummyR2, true);
                         return false;
                     }
                 }
 
-                Thread.Sleep(20);
-
-                NativeOverlapped ovR = new NativeOverlapped { EventHandle = evR };
-                Marshal.StructureToPtr(ovR, pOvR, false);
-                uint rBytes;
-                if (ReadFile(hFile, pRx, (uint)len, out rBytes, pOvR))
+                if (readCompletedImmediately)
                 {
                     Marshal.Copy(pRx, rx, 0, len);
                     return rBytes > 0;
@@ -901,24 +977,31 @@ namespace OpenWidget
                     if (pct > 0 && pct <= 100)
                     {
                         claimDev(c.Vid, c.Pid, c.ContainerId);
+                        string cidKey = (c.ContainerId != Guid.Empty) ? c.ContainerId.ToString("N") : string.Format("{0:X4}_{1:X4}", c.Vid, c.Pid);
                         string fallback = isDualSense ? (c.Pid == 0x0DF2 ? "DualSense Edge" : "DualSense") : "DualShock 4";
                         string cleanName = ReadUsbProductName(c.Path, fallback);
                         if (string.IsNullOrEmpty(cleanName) || cleanName.IndexOf("Wireless Controller", StringComparison.OrdinalIgnoreCase) >= 0)
                             cleanName = fallback;
-                        if (!addedNames.Contains(cleanName))
+                        string typeLabel = isEn ? "Controller" : "Kumanda";
+                        string proto = isBt ? "Bluetooth" : "USB";
+                        string uid = "HID_SONY_" + cidKey;
+                        bool dupId = false;
+                        for (int ri = 0; ri < results.Count; ri++) if (results[ri].IdKey == uid) { dupId = true; break; }
+                        if (!dupId)
                         {
-                            string typeLabel = isEn ? "Controller" : "Kumanda";
-                            string proto = isBt ? "Bluetooth" : "USB";
                             results.Add(new WirelessDeviceReading
                             {
-                                IdKey = string.Format("HID_{0:X4}_{1:X4}", c.Vid, c.Pid),
+                                IdKey = uid,
                                 Icon = "🎮",
                                 Name = cleanName,
                                 Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto),
                                 PctText = isEn ? (pct + "%") : ("%" + pct),
                                 BarPct = pct,
                                 HasBatteryPct = true,
-                                IsCharging = charging
+                                IsCharging = charging,
+                                IsFull = (charging && pct >= 100),
+                                Via = proto,
+                                KindHint = "Gamepad"
                             });
                             addedNames.Add(cleanName);
                         }
@@ -967,21 +1050,28 @@ namespace OpenWidget
                         string cleanName = ReadUsbProductName(c.Path, "Switch Pro Controller");
                         if (string.IsNullOrEmpty(cleanName) || cleanName.Equals("Pro Controller", StringComparison.OrdinalIgnoreCase))
                             cleanName = "Switch Pro Controller";
-                        if (!addedNames.Contains(cleanName))
+                        string uid = "HID_057E_2009_" + (c.ContainerId != Guid.Empty ? c.ContainerId.ToString("N") : "0");
+                        bool dupId = false;
+                        for (int ri = 0; ri < results.Count; ri++) if (results[ri].IdKey == uid) { dupId = true; break; }
+                        if (!dupId)
                         {
                             string lp = (c.Path ?? "").ToLowerInvariant();
                             bool isBt = lp.IndexOf("bthenum", StringComparison.Ordinal) >= 0 || lp.IndexOf("{00001124-", StringComparison.Ordinal) >= 0;
                             string typeLabel = isEn ? "Controller" : "Kumanda";
+                            string proto = isBt ? "Bluetooth" : "USB";
                             results.Add(new WirelessDeviceReading
                             {
-                                IdKey = "HID_057E_2009",
+                                IdKey = uid,
                                 Icon = "🎮",
                                 Name = cleanName,
-                                Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + (isBt ? "Bluetooth" : "USB")),
+                                Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto),
                                 PctText = isEn ? (pct + "%") : ("%" + pct),
                                 BarPct = pct,
                                 HasBatteryPct = true,
-                                IsCharging = charging
+                                IsCharging = charging,
+                                IsFull = (charging && pct >= 100),
+                                Via = proto,
+                                KindHint = "Gamepad"
                             });
                             addedNames.Add(cleanName);
                         }
@@ -1583,6 +1673,7 @@ namespace OpenWidget
                                 string detail = charging
                                     ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda"))
                                     : (mv > 3000 && mv < 4500 ? string.Format("{0} • {1:0.00}V", typeLabel, mv / 1000.0) : (typeLabel + " • " + linkText));
+                                string kindOut = !string.IsNullOrEmpty(kindHint) ? kindHint : (icon == "🎧" ? "Headset" : (icon == "⌨" ? "Keyboard" : (icon == "🎮" ? "Gamepad" : "Mouse")));
                                 results.Add(new WirelessDeviceReading
                                 {
                                     IdKey = !string.IsNullOrEmpty(unitId) ? ("LOGI_UNIT_" + unitId) : cacheKey,
@@ -1591,7 +1682,10 @@ namespace OpenWidget
                                     Detail = detail,
                                     PctText = isEn ? (pct + "%") : ("%" + pct),
                                     BarPct = pct,
-                                    IsCharging = charging
+                                    IsCharging = charging,
+                                    IsFull = (charging && pct >= 100),
+                                    Via = linkText,
+                                    KindHint = kindOut
                                 });
                                 addedNames.Add(devName);
                             }
@@ -1757,7 +1851,10 @@ namespace OpenWidget
                                             Detail = charging ? (isEn ? "Headset • ⚡ Charging" : "Kulaklık • ⚡ Şarjda") : (isEn ? "Headset • 2.4GHz" : "Kulaklık • 2.4GHz"),
                                             PctText = isEn ? (pct + "%") : ("%" + pct),
                                             BarPct = pct,
-                                            IsCharging = charging
+                                            IsCharging = charging,
+                                            IsFull = (charging && pct >= 100),
+                                            Via = "2.4 GHz",
+                                            KindHint = "Headset"
                                         });
                                         addedNames.Add(name);
                                     }
@@ -1818,7 +1915,10 @@ namespace OpenWidget
                                             Detail = charging ? (slotTypeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (slotTypeLabel + " • 2.4GHz"),
                                             PctText = isEn ? (pct + "%") : ("%" + pct),
                                             BarPct = pct,
-                                            IsCharging = charging
+                                            IsCharging = charging,
+                                            IsFull = (charging && pct >= 100),
+                                            Via = "2.4 GHz",
+                                            KindHint = sKinds[si]
                                         });
                                         addedNames.Add(sName);
                                     }
@@ -1866,7 +1966,10 @@ namespace OpenWidget
                                     Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + (pid == 0x00A5 ? "USB" : "2.4GHz")),
                                     PctText = isEn ? (pct + "%") : ("%" + pct),
                                     BarPct = pct,
-                                    IsCharging = charging
+                                    IsCharging = charging,
+                                    IsFull = (charging && pct >= 100),
+                                    Via = (pid == 0x00A5 ? "USB" : "2.4 GHz"),
+                                    KindHint = kindHint
                                 });
                                 addedNames.Add(cleanName);
                             }
@@ -1885,7 +1988,9 @@ namespace OpenWidget
                                 PctText = isEn ? (lastPct + "%") : ("%" + lastPct),
                                 BarPct = lastPct,
                                 IsCharging = false,
-                                IsAsleep = true
+                                IsAsleep = true,
+                                Via = (pid == 0x00A5 ? "USB" : "2.4 GHz"),
+                                KindHint = kindHint
                             });
                             addedNames.Add(cleanName);
                             foreach (HidCollectionInfo cc in kv.Value) claimDev(cc.Vid, cc.Pid, cc.ContainerId);
@@ -2005,7 +2110,10 @@ namespace OpenWidget
                                             Detail = charging ? (isEn ? "Headset • ⚡ Charging" : "Kulaklık • ⚡ Şarjda") : (isEn ? "Headset • 2.4GHz" : "Kulaklık • 2.4GHz"),
                                             PctText = isEn ? (pct + "%") : ("%" + pct),
                                             BarPct = pct,
-                                            IsCharging = charging
+                                            IsCharging = charging,
+                                            IsFull = (charging && pct >= 100),
+                                            Via = "2.4 GHz",
+                                            KindHint = "Headset"
                                         });
                                         addedNames.Add(name);
                                     }
@@ -2051,7 +2159,10 @@ namespace OpenWidget
                                                 : (mv > 3000 && mv < 4500 ? string.Format("{0} • {1:0.00}V", isEn ? "Mouse" : "Fare", mv / 1000.0) : (isEn ? "Mouse • 2.4GHz" : "Fare • 2.4GHz")),
                                             PctText = isEn ? (pct + "%") : ("%" + pct),
                                             BarPct = pct,
-                                            IsCharging = charging
+                                            IsCharging = charging,
+                                            IsFull = (charging && pct >= 100),
+                                            Via = "2.4 GHz",
+                                            KindHint = "Mouse"
                                         });
                                         addedNames.Add(name);
                                     }
@@ -2115,6 +2226,7 @@ namespace OpenWidget
                             {
                                 string icon, typeLabel;
                                 ClassifyDeviceTypeAndIcon(devName, kindHint, isEn, out icon, out typeLabel);
+                                string kindOut = !string.IsNullOrEmpty(kindHint) ? kindHint : (icon == "🎧" ? "Headset" : (icon == "⌨" ? "Keyboard" : "Mouse"));
                                 results.Add(new WirelessDeviceReading
                                 {
                                     IdKey = string.Format("CORSAIR_{0:X4}_{1:X2}", pid, target),
@@ -2123,7 +2235,10 @@ namespace OpenWidget
                                     Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + (target == 0x08 ? "USB" : "2.4GHz")),
                                     PctText = isEn ? (pct + "%") : ("%" + pct),
                                     BarPct = pct,
-                                    IsCharging = charging
+                                    IsCharging = charging,
+                                    IsFull = (charging && pct >= 100),
+                                    Via = (target == 0x08 ? "USB" : "2.4 GHz"),
+                                    KindHint = kindOut
                                 });
                                 addedNames.Add(devName);
                             }
@@ -2368,6 +2483,65 @@ namespace OpenWidget
             return false;
         }
 
+        private static bool KindFromDeviceCategory(string cat, bool isEn, out string icon, out string typeLabel, out string kindHint)
+        {
+            if (!string.IsNullOrEmpty(cat))
+            {
+                string c = cat.Trim();
+                if (c.Equals("Communication.Phone", StringComparison.OrdinalIgnoreCase) || c.StartsWith("Communication.Phone.", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "📱"; typeLabel = isEn ? "Phone" : "Telefon"; kindHint = "Phone"; return true;
+                }
+                if (c.Equals("Input.Keyboard", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "⌨"; typeLabel = isEn ? "Keyboard" : "Klavye"; kindHint = "Keyboard"; return true;
+                }
+                if (c.Equals("Input.Mouse", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "🖱"; typeLabel = isEn ? "Mouse" : "Fare"; kindHint = "Mouse"; return true;
+                }
+                if (c.Equals("Input.Gaming", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "🎮"; typeLabel = isEn ? "Controller" : "Kumanda"; kindHint = "Gamepad"; return true;
+                }
+                if (c.Equals("Audio.Headphones", StringComparison.OrdinalIgnoreCase) || c.StartsWith("Communication.Headset", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "🎧"; typeLabel = isEn ? "Headset" : "Kulaklık"; kindHint = "Headset"; return true;
+                }
+                if (c.Equals("Audio.Speakers", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "🔊"; typeLabel = isEn ? "Speaker" : "Hoparlör"; kindHint = "Speaker"; return true;
+                }
+                if (c.Equals("Audio.Microphone", StringComparison.OrdinalIgnoreCase))
+                {
+                    icon = "🎙"; typeLabel = isEn ? "Microphone" : "Mikrofon"; kindHint = "Mic"; return true;
+                }
+            }
+            icon = ""; typeLabel = ""; kindHint = "";
+            return false;
+        }
+
+        private static string InferTaskbarKind(string name, string icon, string explicitHint)
+        {
+            if (!string.IsNullOrEmpty(explicitHint)) return explicitHint;
+            string ln = (name ?? "").ToLowerInvariant();
+            if (ln.Contains("buds") || ln.Contains("airpod") || ln.Contains("earbud") || ln.Contains("tws") ||
+                ln.Contains("wf-1000") || ln.Contains("wf-c") || ln.Contains("linkbuds") || ln.Contains("liberty ") ||
+                ln.Contains("gamebuds") || ln.Contains("nothing ear") || ln.Contains("moto buds"))
+                return "Earbuds";
+            if (ln.Contains("speaker") || ln.Contains("soundbar") || ln.Contains("flip ") || ln.Contains("charge ") || ln.Contains("marshall"))
+                return "Speaker";
+            if (ln.Contains("microphone") || ln.Contains("mic ") || ln.Contains("quadcast") || ln.Contains("yeti"))
+                return "Mic";
+            if (icon == "🎧") return "Headset";
+            if (icon == "🖱") return "Mouse";
+            if (icon == "⌨") return "Keyboard";
+            if (icon == "📱") return "Phone";
+            if (icon == "🔊") return "Speaker";
+            if (icon == "🎙") return "Mic";
+            return "Gamepad";
+        }
+
         public static void ClassifyDeviceTypeAndIcon(string rawName, string devClass, bool isEn, out string icon, out string typeLabel)
         {
             string lower = ((rawName ?? "") + " " + (devClass ?? "")).ToLowerInvariant();
@@ -2375,6 +2549,16 @@ namespace OpenWidget
             {
                 icon = "⌨";
                 typeLabel = isEn ? "Keyboard" : "Klavye";
+            }
+            else if (lower.Contains("microphone") || lower.Contains("mikrofon") || lower.Contains("quadcast"))
+            {
+                icon = "🎙";
+                typeLabel = isEn ? "Microphone" : "Mikrofon";
+            }
+            else if (lower.Contains("speaker") || lower.Contains("hoparlör") || lower.Contains("soundbar"))
+            {
+                icon = "🔊";
+                typeLabel = isEn ? "Speaker" : "Hoparlör";
             }
             else if (lower.Contains("headset") || lower.Contains("headphone") || lower.Contains("kulaklık") || lower.Contains("airpods") ||
                      lower.Contains("buds") || lower.Contains("cloud") || lower.Contains("arctis") || lower.Contains("nova") ||
@@ -2460,62 +2644,916 @@ namespace OpenWidget
             return string.IsNullOrEmpty(trimmed) ? "Wireless Mouse" : trimmed;
         }
 
-        private static List<string> CollectKnownWirelessPnpNames()
+        private sealed class BtGateEntry
         {
-            List<string> names = new List<string>();
-            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            Action<string> addName = (n) =>
-            {
-                if (string.IsNullOrWhiteSpace(n)) return;
-                string s = StripAudioProfileSuffixes(n);
-                if (!string.IsNullOrEmpty(s) && !IsGenericBluetoothNodeName(s) && seen.Add(s))
-                    names.Add(s);
-            };
+            public ulong NextProbeTick;
+            public int FailCount;
+            public WirelessDeviceReading LastReading;
+        }
+        private static readonly Dictionary<ulong, BtGateEntry> btRfcommGate = new Dictionary<ulong, BtGateEntry>();
+        private static bool ws2Initialized = false;
+        private static ulong hyperxHaste2LinkUpTick = 0;
+        private static bool hyperxHaste2PolledOnce = false;
 
+        private static bool EnsureWinsock()
+        {
+            if (ws2Initialized) return true;
             try
             {
-                Dictionary<string, bool> btMac, btName;
-                QueryClassicBluetoothStates(out btMac, out btName);
-                foreach (string k in btName.Keys) addName(k);
+                byte[] wsa = new byte[408];
+                if (WSAStartup(0x0202, wsa) == 0) { ws2Initialized = true; return true; }
             }
             catch { }
+            return false;
+        }
 
+        private static bool WaitSocketSelect(IntPtr s, bool forWrite, int timeoutMs)
+        {
+            if (timeoutMs <= 0) return false;
+            FD_SET_1 fds = new FD_SET_1 { fd_count = 1, fd0 = s };
+            TIMEVAL tv = new TIMEVAL { tv_sec = timeoutMs / 1000, tv_usec = (timeoutMs % 1000) * 1000 };
+            int r = forWrite ? select(0, IntPtr.Zero, ref fds, IntPtr.Zero, ref tv) : select(0, ref fds, IntPtr.Zero, IntPtr.Zero, ref tv);
+            return r > 0 && fds.fd_count > 0;
+        }
+
+        private static IntPtr ConnectRfcommNonBlocking(ulong btAddr, Guid serviceGuid, int timeoutMs)
+        {
+            IntPtr s = IntPtr.Zero;
             try
             {
-                IntPtr hPnp = SetupDiGetClassDevsAll(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x04);
-                if (hPnp != IntPtr.Zero && hPnp != new IntPtr(-1))
+                s = socket(32, 1, 3); // AF_BTH=32, SOCK_STREAM=1, BTHPROTO_RFCOMM=3
+                if (s == IntPtr.Zero || s == new IntPtr(-1)) return IntPtr.Zero;
+                uint nonBlk = 1;
+                ioctlsocket(s, unchecked((int)0x8004667E), ref nonBlk);
+                SOCKADDR_BTH sa = new SOCKADDR_BTH
                 {
+                    addressFamily = 32,
+                    btAddr = btAddr,
+                    serviceClassId = serviceGuid,
+                    port = 0
+                };
+                int cr = connect(s, ref sa, Marshal.SizeOf(typeof(SOCKADDR_BTH)));
+                if (cr == 0 || (WSAGetLastError() == 10035 && WaitSocketSelect(s, true, timeoutMs)))
+                    return s;
+                closesocket(s);
+            }
+            catch { if (s != IntPtr.Zero && s != new IntPtr(-1)) try { closesocket(s); } catch { } }
+            return IntPtr.Zero;
+        }
+
+        private static ushort Crc16Xmodem(byte[] data, int offset, int count)
+        {
+            ushort crc = 0;
+            for (int i = 0; i < count; i++)
+            {
+                crc ^= (ushort)(data[offset + i] << 8);
+                for (int b = 0; b < 8; b++)
+                    crc = (crc & 0x8000) != 0 ? (ushort)((crc << 1) ^ 0x1021) : (ushort)(crc << 1);
+            }
+            return crc;
+        }
+
+        private static bool TryParseGalaxyBudsFrame(List<byte> buf, bool legacy, out int left, out int right, out int casePct)
+        {
+            left = -1; right = -1; casePct = -1;
+            byte som = legacy ? (byte)0xFE : (byte)0xFD;
+            byte eom = legacy ? (byte)0xEE : (byte)0xDD;
+            bool found = false;
+            for (int i = 0; i + 6 <= buf.Count; i++)
+            {
+                if (buf[i] != som) continue;
+                int len;
+                if (legacy)
+                {
+                    len = buf[i + 2];
+                }
+                else
+                {
+                    int hdr = buf[i + 1] | (buf[i + 2] << 8);
+                    if ((hdr & 0x2000) != 0) continue;
+                    len = hdr & 0x3FF;
+                }
+                if (len < 3 || i + 3 + len >= buf.Count || buf[i + 3 + len] != eom) continue;
+                ushort crc = (ushort)(buf[i + 3 + len - 2] | (buf[i + 3 + len - 1] << 8));
+                if (Crc16Xmodem(buf.ToArray(), i + 3, len - 2) != crc) continue;
+                byte msgId = buf[i + 3];
+                int pStart = i + 4;
+                int pLen = len - 3;
+                if (msgId == 0x61 && pLen >= 4)
+                {
+                    left = (buf[pStart + 2] >= 1 && buf[pStart + 2] <= 100) ? buf[pStart + 2] : -1;
+                    right = (buf[pStart + 3] >= 1 && buf[pStart + 3] <= 100) ? buf[pStart + 3] : -1;
+                    if (!legacy && pLen >= 8 && buf[pStart + 7] >= 1 && buf[pStart + 7] <= 100) casePct = buf[pStart + 7];
+                    found = (left >= 0 || right >= 0);
+                }
+                else if (msgId == 0x60 && pLen >= 3)
+                {
+                    left = (buf[pStart + 1] >= 1 && buf[pStart + 1] <= 100) ? buf[pStart + 1] : -1;
+                    right = (buf[pStart + 2] >= 1 && buf[pStart + 2] <= 100) ? buf[pStart + 2] : -1;
+                    if (!legacy && pLen >= 7 && buf[pStart + 6] >= 1 && buf[pStart + 6] <= 100) casePct = buf[pStart + 6];
+                    found = (left >= 0 || right >= 0);
+                }
+                i += 3 + len;
+            }
+            return found;
+        }
+
+        private static byte[] SonyMdrEncode(byte msgType, byte seq, byte[] payload)
+        {
+            int plen = payload != null ? payload.Length : 0;
+            byte[] raw = new byte[6 + plen + 1];
+            raw[0] = msgType;
+            raw[1] = seq;
+            raw[2] = (byte)((plen >> 24) & 0xFF);
+            raw[3] = (byte)((plen >> 16) & 0xFF);
+            raw[4] = (byte)((plen >> 8) & 0xFF);
+            raw[5] = (byte)(plen & 0xFF);
+            if (plen > 0) Array.Copy(payload, 0, raw, 6, plen);
+            byte sum = 0;
+            for (int i = 0; i < raw.Length - 1; i++) sum = (byte)(sum + raw[i]);
+            raw[raw.Length - 1] = sum;
+            List<byte> outBytes = new List<byte>(raw.Length + 8);
+            outBytes.Add(0x3E);
+            for (int i = 0; i < raw.Length; i++)
+            {
+                byte b = raw[i];
+                if (b == 0x3E || b == 0x3C || b == 0x3D)
+                {
+                    outBytes.Add(0x3D);
+                    outBytes.Add((byte)(b & 0xEF));
+                }
+                else
+                {
+                    outBytes.Add(b);
+                }
+            }
+            outBytes.Add(0x3C);
+            return outBytes.ToArray();
+        }
+
+        private static bool SonyMdrTakeMessage(List<byte> buf, out byte msgType, out byte seq, out byte[] payload)
+        {
+            msgType = 0; seq = 0; payload = null;
+            while (buf.Count > 0)
+            {
+                int start = buf.IndexOf(0x3E);
+                if (start < 0) { buf.Clear(); return false; }
+                if (start > 0) buf.RemoveRange(0, start);
+                int end = -1;
+                for (int i = 1; i < buf.Count; i++)
+                {
+                    if (buf[i] == 0x3C || buf[i] == 0x3E) { end = i; break; }
+                }
+                if (end < 0) return false;
+                if (buf[end] == 0x3E) { buf.RemoveRange(0, end); continue; }
+                List<byte> raw = new List<byte>(end);
+                bool bad = false;
+                for (int i = 1; i < end; i++)
+                {
+                    if (buf[i] == 0x3D)
+                    {
+                        if (++i >= end) { bad = true; break; }
+                        raw.Add((byte)(buf[i] | 0x10));
+                    }
+                    else raw.Add(buf[i]);
+                }
+                buf.RemoveRange(0, end + 1);
+                if (bad || raw.Count < 7) continue;
+                int pLen = (raw[2] << 24) | (raw[3] << 16) | (raw[4] << 8) | raw[5];
+                if (pLen < 0 || pLen != raw.Count - 7) continue;
+                byte sum = 0;
+                for (int i = 0; i + 1 < raw.Count; i++) sum = (byte)(sum + raw[i]);
+                if (sum != raw[raw.Count - 1]) continue;
+                msgType = raw[0];
+                seq = raw[1];
+                payload = new byte[pLen];
+                for (int i = 0; i < pLen; i++) payload[i] = raw[6 + i];
+                return true;
+            }
+            return false;
+        }
+
+        private static bool SonyMdrAsk(IntPtr s, ref byte seq, List<byte> buf, byte[] cmdPayload, byte replyId, int timeoutMs, out byte[] replyPayload)
+        {
+            replyPayload = null;
+            byte[] enc = SonyMdrEncode(0x0C, seq, cmdPayload);
+            if (!WaitSocketSelect(s, true, 900) || send(s, enc, enc.Length, 0) != enc.Length) return false;
+            ulong deadline = GetTickCount64() + (ulong)timeoutMs;
+            byte[] chunk = new byte[512];
+            while (GetTickCount64() < deadline)
+            {
+                byte mt, sq;
+                byte[] pl;
+                while (SonyMdrTakeMessage(buf, out mt, out sq, out pl))
+                {
+                    if (mt == 0x01) { seq = sq; continue; }
+                    if (mt != 0x0C) continue;
+                    byte[] ack = SonyMdrEncode(0x01, (byte)(1 - sq), null);
+                    send(s, ack, ack.Length, 0);
+                    if (pl != null && pl.Length > 0 && pl[0] == replyId) { replyPayload = pl; return true; }
+                }
+                ulong now = GetTickCount64();
+                if (now >= deadline || buf.Count > 8192 || !WaitSocketSelect(s, false, (int)(deadline - now))) break;
+                int n = recv(s, chunk, chunk.Length, 0);
+                if (n <= 0) break;
+                for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+            }
+            return false;
+        }
+
+        private static bool SoundcoreExchange(IntPtr s, byte cmdGroup, byte cmdId, int timeoutMs, out byte[] body)
+        {
+            body = null;
+            byte[] tx = new byte[] { 0x08, 0xEE, 0x00, 0x00, 0x00, cmdGroup, cmdId, 0x0A, 0x00, 0x00 };
+            byte sum = 0;
+            for (int i = 0; i < 9; i++) sum = (byte)(sum + tx[i]);
+            tx[9] = sum;
+            if (send(s, tx, tx.Length, 0) != tx.Length) return false;
+            List<byte> buf = new List<byte>();
+            byte[] chunk = new byte[512];
+            ulong deadline = GetTickCount64() + (ulong)timeoutMs;
+            while (buf.Count < 4096)
+            {
+                ulong now = GetTickCount64();
+                if (now >= deadline || !WaitSocketSelect(s, false, (int)(deadline - now))) break;
+                int n = recv(s, chunk, chunk.Length, 0);
+                if (n <= 0) break;
+                for (int i = 0; i < n; i++) buf.Add(chunk[i]);
+                for (int i = 0; i + 10 <= buf.Count; i++)
+                {
+                    if (buf[i] != 0x09 || buf[i + 1] != 0xFF || buf[i + 2] != 0x00 || buf[i + 3] != 0x00 || buf[i + 4] != 0x01) continue;
+                    int totalLen = buf[i + 7] | (buf[i + 8] << 8);
+                    if (totalLen < 10 || totalLen > 1024 || i + totalLen > buf.Count) continue;
+                    byte csum = 0;
+                    for (int ci = 0; ci < totalLen - 1; ci++) csum = (byte)(csum + buf[i + ci]);
+                    if (csum != buf[i + totalLen - 1]) continue;
+                    if (buf[i + 5] == cmdGroup && buf[i + 6] == cmdId)
+                    {
+                        int bLen = totalLen - 10;
+                        body = new byte[bLen];
+                        for (int bi = 0; bi < bLen; bi++) body[bi] = buf[i + 9 + bi];
+                        return true;
+                    }
+                    i += totalLen - 1;
+                }
+            }
+            return false;
+        }
+
+        private sealed class RfcommBtTarget
+        {
+            public ulong Addr;
+            public string AddrHex;
+            public string Name;
+            public Guid ContainerId;
+            public bool IsSony;
+            public bool IsGalaxyBuds;
+            public bool IsSoundcore;
+            public Guid SoundcoreVendorGuid;
+        }
+
+        private static void PollBluetoothRfcommAudio(
+            List<RfcommBtTarget> targets,
+            bool isEn,
+            HashSet<Guid> claimedContainers,
+            HashSet<string> addedNames,
+            List<WirelessDeviceReading> results)
+        {
+            if (targets == null || targets.Count == 0 || !EnsureWinsock()) return;
+            ulong now = GetTickCount64();
+            HashSet<ulong> activeAddrs = new HashSet<ulong>();
+            for (int i = 0; i < targets.Count; i++) activeAddrs.Add(targets[i].Addr);
+            List<ulong> staleKeys = new List<ulong>();
+            foreach (ulong k in btRfcommGate.Keys) if (!activeAddrs.Contains(k)) staleKeys.Add(k);
+            for (int i = 0; i < staleKeys.Count; i++) btRfcommGate.Remove(staleKeys[i]);
+
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                RfcommBtTarget t = targets[ti];
+                if (t.ContainerId != Guid.Empty && claimedContainers.Contains(t.ContainerId)) continue;
+                BtGateEntry gate;
+                if (!btRfcommGate.TryGetValue(t.Addr, out gate))
+                {
+                    gate = new BtGateEntry();
+                    btRfcommGate[t.Addr] = gate;
+                }
+                if (now < gate.NextProbeTick)
+                {
+                    if (gate.LastReading != null && !addedNames.Contains(gate.LastReading.Name))
+                    {
+                        results.Add(gate.LastReading);
+                        addedNames.Add(gate.LastReading.Name);
+                        if (t.ContainerId != Guid.Empty) claimedContainers.Add(t.ContainerId);
+                    }
+                    continue;
+                }
+
+                WirelessDeviceReading reading = null;
+                if (t.IsGalaxyBuds)
+                {
+                    Guid[] uuids = new Guid[] {
+                        new Guid("2e73a4ad-332d-41fc-90e2-16bef06523f2"),
+                        new Guid("00001101-0000-1000-8000-00805f9b34fb"),
+                        new Guid("00001102-0000-1000-8000-00805f9b34fd")
+                    };
+                    for (int ui = 0; ui < uuids.Length && reading == null; ui++)
+                    {
+                        IntPtr sock = ConnectRfcommNonBlocking(t.Addr, uuids[ui], 3000);
+                        if (sock == IntPtr.Zero) continue;
+                        try
+                        {
+                            List<byte> buf = new List<byte>();
+                            byte[] chunk = new byte[512];
+                            ulong dl = GetTickCount64() + 2600;
+                            bool legacy = (ui == 2);
+                            while (buf.Count < 8192)
+                            {
+                                ulong cur = GetTickCount64();
+                                if (cur >= dl || !WaitSocketSelect(sock, false, (int)(dl - cur))) break;
+                                int n = recv(sock, chunk, chunk.Length, 0);
+                                if (n <= 0) break;
+                                for (int bi = 0; bi < n; bi++) buf.Add(chunk[bi]);
+                                int lPct, rPct, cPct;
+                                if (TryParseGalaxyBudsFrame(buf, legacy, out lPct, out rPct, out cPct))
+                                {
+                                    int mainPct = (lPct >= 0 && rPct >= 0) ? Math.Min(lPct, rPct) : (lPct >= 0 ? lPct : rPct);
+                                    if (mainPct > 0)
+                                    {
+                                        string det = "Bluetooth • " + string.Format("L {0} R {1}", lPct >= 0 ? (lPct + "%") : "-", rPct >= 0 ? (rPct + "%") : "-");
+                                        if (cPct >= 0) det += (isEn ? " • Case " : " • Kutu ") + cPct + "%";
+                                        reading = new WirelessDeviceReading
+                                        {
+                                            IdKey = "RFCOMM_GBUDS_" + t.AddrHex,
+                                            Icon = "🎧",
+                                            Name = t.Name,
+                                            Detail = det,
+                                            PctText = isEn ? (mainPct + "%") : ("%" + mainPct),
+                                            BarPct = mainPct,
+                                            HasBatteryPct = true,
+                                            IsCharging = false,
+                                            Via = "Bluetooth",
+                                            KindHint = "Earbuds",
+                                            LeftPct = lPct,
+                                            RightPct = rPct,
+                                            CasePct = cPct
+                                        };
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        finally { closesocket(sock); }
+                    }
+                }
+                else if (t.IsSony)
+                {
+                    Guid[] uuids = new Guid[] {
+                        new Guid("96cc203e-5068-46ad-b32d-e316f5e069ba"),
+                        new Guid("956c7b26-d49a-4ba8-b03f-b17d393cb6e2")
+                    };
+                    for (int ui = 0; ui < uuids.Length && reading == null; ui++)
+                    {
+                        IntPtr sock = ConnectRfcommNonBlocking(t.Addr, uuids[ui], 3000);
+                        if (sock == IntPtr.Zero) continue;
+                        try
+                        {
+                            byte seq = 0;
+                            List<byte> buf = new List<byte>();
+                            byte[] pl;
+                            bool v2 = SonyMdrAsk(sock, ref seq, buf, new byte[] { 0x00, 0x00 }, 0x01, 1200, out pl) && pl != null && pl.Length >= 8;
+                            byte req = v2 ? (byte)0x22 : (byte)0x10;
+                            byte rep = v2 ? (byte)0x23 : (byte)0x11;
+                            int level = -1, lPct = -1, rPct = -1, cPct = -1;
+                            bool chg = false, dual = false;
+                            byte[] bPl = null;
+                            if (v2)
+                            {
+                                if (SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x01 }, rep, 1200, out bPl) ||
+                                    SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x09 }, rep, 1200, out bPl))
+                                {
+                                    if (bPl != null && bPl.Length >= 6 && (bPl[1] == 0x01 || bPl[1] == 0x09))
+                                    {
+                                        dual = true;
+                                        lPct = (bPl[2] >= 1 && bPl[2] <= 100) ? bPl[2] : -1;
+                                        rPct = (bPl[4] >= 1 && bPl[4] <= 100) ? bPl[4] : -1;
+                                        chg = (bPl[3] == 1 || bPl[5] == 1);
+                                        level = (lPct >= 0 && rPct >= 0) ? Math.Min(lPct, rPct) : (lPct >= 0 ? lPct : rPct);
+                                        byte[] cPl;
+                                        if (SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x0A }, rep, 700, out cPl) && cPl != null && cPl.Length >= 3 && cPl[1] == 0x0A && cPl[2] >= 1 && cPl[2] <= 100)
+                                            cPct = cPl[2];
+                                    }
+                                }
+                                if (level <= 0 && SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x00 }, rep, 1200, out bPl) && bPl != null && bPl.Length >= 4 && bPl[1] == 0x00 && bPl[2] <= 100)
+                                {
+                                    level = bPl[2]; chg = (bPl[3] == 1);
+                                }
+                            }
+                            else
+                            {
+                                if (SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x00 }, rep, 1200, out bPl) && bPl != null && bPl.Length >= 4 && bPl[1] == 0x00 && bPl[2] <= 100)
+                                {
+                                    level = bPl[2]; chg = (bPl[3] == 1);
+                                }
+                                else if (SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x01 }, rep, 1200, out bPl) && bPl != null && bPl.Length >= 6 && bPl[1] == 0x01)
+                                {
+                                    dual = true;
+                                    lPct = (bPl[2] >= 1 && bPl[2] <= 100) ? bPl[2] : -1;
+                                    rPct = (bPl[4] >= 1 && bPl[4] <= 100) ? bPl[4] : -1;
+                                    chg = (bPl[3] == 1 || bPl[5] == 1);
+                                    level = (lPct >= 0 && rPct >= 0) ? Math.Min(lPct, rPct) : (lPct >= 0 ? lPct : rPct);
+                                    byte[] cPl;
+                                    if (SonyMdrAsk(sock, ref seq, buf, new byte[] { req, 0x0A }, rep, 700, out cPl) && cPl != null && cPl.Length >= 3 && cPl[1] == 0x0A && cPl[2] >= 1 && cPl[2] <= 100)
+                                        cPct = cPl[2];
+                                }
+                            }
+                            if (level > 0 && level <= 100)
+                            {
+                                string det = dual
+                                    ? ("Bluetooth • " + string.Format("L {0} R {1}", lPct >= 0 ? (lPct + "%") : "-", rPct >= 0 ? (rPct + "%") : "-") + (cPct >= 0 ? ((isEn ? " • Case " : " • Kutu ") + cPct + "%") : ""))
+                                    : (chg ? ("Bluetooth • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : ((isEn ? "Headset" : "Kulaklık") + " • Bluetooth"));
+                                reading = new WirelessDeviceReading
+                                {
+                                    IdKey = "RFCOMM_SONY_" + t.AddrHex,
+                                    Icon = "🎧",
+                                    Name = t.Name,
+                                    Detail = det,
+                                    PctText = isEn ? (level + "%") : ("%" + level),
+                                    BarPct = level,
+                                    HasBatteryPct = true,
+                                    IsCharging = chg,
+                                    IsFull = (chg && level >= 100),
+                                    Via = "Bluetooth",
+                                    KindHint = dual ? "Earbuds" : "Headset",
+                                    LeftPct = lPct,
+                                    RightPct = rPct,
+                                    CasePct = cPct
+                                };
+                            }
+                        }
+                        finally { closesocket(sock); }
+                    }
+                }
+                else if (t.IsSoundcore)
+                {
+                    List<Guid> uuids = new List<Guid>();
+                    if (t.SoundcoreVendorGuid != Guid.Empty) uuids.Add(t.SoundcoreVendorGuid);
+                    uuids.Add(new Guid("00001101-0000-1000-8000-00805f9b34fb"));
+                    for (int ui = 0; ui < uuids.Count && reading == null; ui++)
+                    {
+                        IntPtr sock = ConnectRfcommNonBlocking(t.Addr, uuids[ui], 2500);
+                        if (sock == IntPtr.Zero) continue;
+                        try
+                        {
+                            byte[] lvlBody;
+                            if (SoundcoreExchange(sock, 0x01, 0x03, 1200, out lvlBody) && lvlBody != null && lvlBody.Length >= 1)
+                            {
+                                int maxLv = 5;
+                                string ln = (t.Name ?? "").ToLowerInvariant();
+                                if (ln.Contains("liberty 4 pro")) maxLv = 100;
+                                else if (ln.Contains("space one pro") || ln.Contains("liberty 5")) maxLv = 9;
+                                Func<byte, int> scaleLv = raw => raw == 0xFF ? -1 : Math.Max(0, Math.Min(100, (maxLv == 100) ? (int)raw : (int)Math.Round((raw * 100.0) / maxLv)));
+
+                                int pct = -1, lPct = -1, rPct = -1;
+                                bool dual = false, chg = false;
+                                if (lvlBody.Length >= 2 && (ln.Contains("liberty") || ln.Contains("p3") || ln.Contains("p20") || ln.Contains("p30") || ln.Contains("p40") || ln.Contains("a40") || ln.Contains("a3i")))
+                                {
+                                    dual = true;
+                                    lPct = scaleLv(lvlBody[0]);
+                                    rPct = scaleLv(lvlBody[1]);
+                                    pct = (lPct >= 0 && rPct >= 0) ? Math.Min(lPct, rPct) : (lPct >= 0 ? lPct : rPct);
+                                }
+                                else
+                                {
+                                    pct = scaleLv(lvlBody[0]);
+                                }
+                                byte[] chgBody;
+                                if (SoundcoreExchange(sock, 0x01, 0x04, 900, out chgBody) && chgBody != null && chgBody.Length >= 1)
+                                {
+                                    chg = (chgBody[0] == 1) || (chgBody.Length >= 2 && chgBody[1] == 1);
+                                }
+                                if (pct > 0 && pct <= 100)
+                                {
+                                    string det = dual
+                                        ? ("Bluetooth • " + string.Format("L {0} R {1}", lPct >= 0 ? (lPct + "%") : "-", rPct >= 0 ? (rPct + "%") : "-"))
+                                        : (chg ? ("Bluetooth • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : ((isEn ? "Headset" : "Kulaklık") + " • Bluetooth"));
+                                    reading = new WirelessDeviceReading
+                                    {
+                                        IdKey = "RFCOMM_ANKER_" + t.AddrHex,
+                                        Icon = "🎧",
+                                        Name = t.Name,
+                                        Detail = det,
+                                        PctText = isEn ? (pct + "%") : ("%" + pct),
+                                        BarPct = pct,
+                                        HasBatteryPct = true,
+                                        IsCharging = chg,
+                                        IsFull = (chg && pct >= 100),
+                                        Via = "Bluetooth",
+                                        KindHint = dual ? "Earbuds" : "Headset",
+                                        LeftPct = lPct,
+                                        RightPct = rPct
+                                    };
+                                }
+                            }
+                        }
+                        finally { closesocket(sock); }
+                    }
+                }
+
+                if (reading != null)
+                {
+                    gate.FailCount = 0;
+                    gate.LastReading = reading;
+                    gate.NextProbeTick = now + 300000UL; // 5 min cooldown prevents A2DP stutter
+                    if (!addedNames.Contains(reading.Name))
+                    {
+                        results.Add(reading);
+                        addedNames.Add(reading.Name);
+                        if (t.ContainerId != Guid.Empty) claimedContainers.Add(t.ContainerId);
+                    }
+                }
+                else
+                {
+                    gate.FailCount++;
+                    ulong backoffMs = (gate.FailCount == 1) ? 300000UL : (gate.FailCount == 2 ? 600000UL : (gate.FailCount == 3 ? 1200000UL : 1800000UL));
+                    gate.NextProbeTick = now + backoffMs;
+                }
+            }
+        }
+
+        private static bool QuerySteelSeriesEcho(IntPtr hDev, byte cmd, out byte[] reply)
+        {
+            reply = null;
+            byte[] tx = new byte[] { 0x00, cmd };
+            ulong end = GetTickCount64() + 900;
+            ulong nextSend = 0;
+            HidD_FlushQueue(hDev);
+            while (GetTickCount64() < end)
+            {
+                ulong now = GetTickCount64();
+                if (now >= nextSend)
+                {
+                    if (!OverlappedHidWriteOnly(hDev, tx, 150)) return false;
+                    nextSend = now + 100;
+                }
+                int wait = (int)Math.Min(100, (long)(end - now));
+                if (wait <= 0) break;
+                byte[] rx;
+                int n = OverlappedHidReadOne(hDev, 64, out rx, wait, false);
+                if (n >= 2 && rx != null)
+                {
+                    if (rx[0] == cmd) { reply = rx; return true; }
+                    if (rx[0] == 0x40 && rx[1] == 0xFF) return false; // mouse off
+                }
+            }
+            return false;
+        }
+
+        private static void PollDriverCoreMice(
+            List<HidCollectionInfo> colls,
+            bool isEn,
+            HashSet<uint> claimedVidPids,
+            Action<ushort, ushort, Guid> claimDev,
+            Dictionary<string, int> lastKnownPcts,
+            HashSet<string> addedNames,
+            List<WirelessDeviceReading> results)
+        {
+            foreach (HidCollectionInfo c in colls)
+            {
+                bool isDcVendor = (c.Vid == 0x373E || c.Vid == 0x37B0 || c.Vid == 0x258A || c.Vid == 0x3770 || c.Vid == 0x33E4 ||
+                                   (c.Vid == 0x36A7 && c.Pid == 0xA874 && c.UsagePage == 0xFFFF && c.Usage == 0x0000));
+                if (!isDcVendor || c.FeatLen != 65) continue;
+                uint vpk = ((uint)c.Vid << 16) | c.Pid;
+                if (claimedVidPids.Contains(vpk)) continue;
+
+                IntPtr hDc = CreateFile(c.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (hDc == IntPtr.Zero || hDc == new IntPtr(-1)) continue;
+                try
+                {
+                    byte[] resp = new byte[65];
+                    bool ok = false;
+                    for (int attempt = 0; attempt < 2; attempt++)
+                    {
+                        byte[] req = new byte[65];
+                        req[3] = 0x02; req[4] = 0x02; req[6] = 0x83;
+                        if (!HidD_SetFeature(hDc, req, 65)) break;
+                        Thread.Sleep(c.Vid == 0x3770 ? 180 : 90);
+                        Array.Clear(resp, 0, 65);
+                        resp[0] = 0x00;
+                        if (!HidD_GetFeature(hDc, resp, 65)) break;
+                        int off = (resp[1] == 0xA1 || resp[1] == 0xA4 || resp[1] == 0xA0) && resp[6] == 0x83 ? 1 :
+                                  ((resp[0] == 0xA1 || resp[0] == 0xA4 || resp[0] == 0xA0) && resp[5] == 0x83 ? 0 : -1);
+                        if (off < 0) break;
+                        if (resp[off] == 0xA0 && attempt == 0) { Thread.Sleep(350); continue; }
+                        byte status = resp[off];
+                        int chgByte = resp[off + 6];
+                        int pctByte = resp[off + 7];
+                        if (pctByte > 100) break;
+
+                        claimDev(c.Vid, c.Pid, c.ContainerId);
+                        string fallback = (c.Vid == 0x373E || c.Vid == 0x37B0) ? "LAMZU Wireless Mouse"
+                            : (c.Vid == 0x36A7 ? "WLMouse YING" : (c.Vid == 0x3770 ? "Hitscan Hyperlight"
+                            : (c.Vid == 0x33E4 ? "G-Wolves Wireless" : "Glorious Wireless")));
+                        string rawName = ReadUsbProductName(c.Path, fallback);
+                        string cleanName = Regex.Replace(string.IsNullOrEmpty(rawName) ? fallback : rawName, "(?i)\\s*(wireless\\s*)?(dongle|receiver)$", "").Trim();
+                        if (string.IsNullOrEmpty(cleanName)) cleanName = fallback;
+                        string icon, typeLabel;
+                        ClassifyDeviceTypeAndIcon(cleanName, "", isEn, out icon, out typeLabel);
+                        string idKey = string.Format("DC_{0:X4}_{1:X4}", c.Vid, c.Pid);
+                        bool cable = cleanName.IndexOf("Wired", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                        if (status == 0xA1 && pctByte > 0)
+                        {
+                            bool chg = cable || chgByte == 1;
+                            lastKnownPcts[idKey] = pctByte;
+                            if (!addedNames.Contains(cleanName))
+                            {
+                                results.Add(new WirelessDeviceReading
+                                {
+                                    IdKey = idKey,
+                                    Icon = icon,
+                                    Name = cleanName,
+                                    Detail = chg ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + (cable ? "USB" : "2.4GHz")),
+                                    PctText = isEn ? (pctByte + "%") : ("%" + pctByte),
+                                    BarPct = pctByte,
+                                    HasBatteryPct = true,
+                                    IsCharging = chg,
+                                    IsFull = (chg && pctByte >= 100),
+                                    Via = cable ? "USB" : "2.4 GHz",
+                                    KindHint = icon == "⌨" ? "Keyboard" : "Mouse"
+                                });
+                                addedNames.Add(cleanName);
+                            }
+                        }
+                        else if (lastKnownPcts.ContainsKey(idKey) && lastKnownPcts[idKey] > 0 && !addedNames.Contains(cleanName))
+                        {
+                            int lastP = lastKnownPcts[idKey];
+                            results.Add(new WirelessDeviceReading
+                            {
+                                IdKey = idKey,
+                                Icon = icon,
+                                Name = cleanName,
+                                Detail = typeLabel + " • " + (isEn ? "Sleep" : "Uyku"),
+                                PctText = isEn ? (lastP + "%") : ("%" + lastP),
+                                BarPct = lastP,
+                                HasBatteryPct = true,
+                                IsCharging = false,
+                                IsAsleep = true,
+                                Via = "2.4 GHz",
+                                KindHint = icon == "⌨" ? "Keyboard" : "Mouse"
+                            });
+                            addedNames.Add(cleanName);
+                        }
+                        ok = true;
+                        break;
+                    }
+                    if (ok) continue;
+                }
+                finally { CloseHandle(hDc); }
+            }
+        }
+
+        private static int QueryRogReport(IntPtr hDev, byte rid, byte cmd, byte sub, out byte[] reply)
+        {
+            reply = null;
+            byte[] tx = new byte[] { rid, cmd, sub };
+            HidD_FlushQueue(hDev);
+            if (!OverlappedHidWriteOnly(hDev, tx, 150)) return -1;
+            ulong end = GetTickCount64() + 450;
+            while (GetTickCount64() < end)
+            {
+                int left = (int)(end - GetTickCount64());
+                if (left <= 0) break;
+                byte[] rx;
+                int n = OverlappedHidReadOne(hDev, 65, out rx, Math.Min(120, left), false);
+                if (n < 11 || rx == null) return -1;
+                if (rid == 0)
+                {
+                    byte[] padded = new byte[rx.Length + 1];
+                    padded[0] = 0x00;
+                    Array.Copy(rx, 0, padded, 1, rx.Length);
+                    rx = padded;
+                }
+                if (rx.Length < 12) continue;
+                if (rx[1] == 0xFF && rx[2] == 0xAA) return 2; // asleep
+                if (rx[1] == cmd && rx[2] == sub) { reply = rx; return 1; }
+            }
+            return -1;
+        }
+
+        private static void PollAsusRogHid(
+            List<HidCollectionInfo> colls,
+            bool isEn,
+            HashSet<uint> claimedVidPids,
+            Action<ushort, ushort, Guid> claimDev,
+            HashSet<string> addedNames,
+            List<WirelessDeviceReading> results)
+        {
+            // Support ROG Omni Receiver (0B05:1ACE) + popular ASUS ROG / TUF wireless mice & keyboards (VID 0B05)
+            Dictionary<string, List<HidCollectionInfo>> omniGroups = new Dictionary<string, List<HidCollectionInfo>>(StringComparer.OrdinalIgnoreCase);
+            foreach (HidCollectionInfo c in colls)
+            {
+                if (c.Vid != 0x0B05) continue;
+                if (c.Pid == 0x1ACE && !claimedVidPids.Contains(((uint)0x0B05 << 16) | 0x1ACE))
+                {
+                    string lp = (c.Path ?? "").ToLowerInvariant();
+                    if (lp.IndexOf("&mi_02&col", StringComparison.Ordinal) >= 0 && c.OutLen >= 12)
+                    {
+                        string rk = GetHidPhysicalKey(c.Path);
+                        if (!string.IsNullOrEmpty(rk))
+                        {
+                            List<HidCollectionInfo> grp;
+                            if (!omniGroups.TryGetValue(rk, out grp)) { grp = new List<HidCollectionInfo>(); omniGroups[rk] = grp; }
+                            grp.Add(c);
+                        }
+                    }
+                }
+            }
+
+            foreach (var kv in omniGroups)
+            {
+                List<HidCollectionInfo> grp = kv.Value;
+                HidCollectionInfo col1 = null, col2 = null, col3 = null;
+                for (int i = 0; i < grp.Count; i++)
+                {
+                    string lp = grp[i].Path.ToLowerInvariant();
+                    if (lp.IndexOf("col01", StringComparison.Ordinal) >= 0) col1 = grp[i];
+                    else if (lp.IndexOf("col02", StringComparison.Ordinal) >= 0) col2 = grp[i];
+                    else if (lp.IndexOf("col03", StringComparison.Ordinal) >= 0) col3 = grp[i];
+                }
+                if (col1 == null) continue;
+                IntPtr h1 = CreateFile(col1.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                if (h1 == IntPtr.Zero || h1 == new IntPtr(-1)) continue;
+                byte[] paired;
+                int pRes;
+                try { pRes = QueryRogReport(h1, 0x01, 0xA0, 0x00, out paired); }
+                finally { CloseHandle(h1); }
+                if (pRes != 1 || paired == null) continue;
+
+                claimDev(0x0B05, 0x1ACE, col1.ContainerId);
+                for (int at = 5; at + 1 < paired.Length; at += 4)
+                {
+                    ushort slotPid = (ushort)(paired[at] | (paired[at + 1] << 8));
+                    if (slotPid == 0) break;
+                    bool isKbSlot = (slotPid == 0x1A85 || slotPid == 0x1B42 || slotPid == 0x1CF1 || slotPid == 0x1B06 || slotPid == 0x1AB0 || slotPid == 0x1B7A);
+                    HidCollectionInfo targetCol = isKbSlot ? col2 : col3;
+                    byte rid = isKbSlot ? (byte)0x02 : (byte)0x03;
+                    byte sub = isKbSlot ? (byte)0x01 : (byte)0x07;
+                    if (targetCol == null) continue;
+                    IntPtr hSlot = CreateFile(targetCol.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                    if (hSlot == IntPtr.Zero || hSlot == new IntPtr(-1)) continue;
                     try
                     {
-                        SP_DEVINFO_DATA devInfo = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA)) };
-                        StringBuilder sbInst = new StringBuilder(256);
-                        StringBuilder sbName = new StringBuilder(256);
-                        uint idx = 0;
-                        while (SetupDiEnumDeviceInfo(hPnp, idx, ref devInfo))
+                        byte[] rep;
+                        if (QueryRogReport(hSlot, rid, 0x12, sub, out rep) == 1 && rep != null)
                         {
-                            idx++;
-                            sbInst.Clear();
-                            int req;
-                            SetupDiGetDeviceInstanceIdW(hPnp, ref devInfo, sbInst, sbInst.Capacity, out req);
-                            string id = sbInst.ToString();
-                            if (!id.StartsWith("BTH", StringComparison.OrdinalIgnoreCase) &&
-                                id.IndexOf("VID_373B", StringComparison.OrdinalIgnoreCase) < 0 &&
-                                id.IndexOf("VID_3554", StringComparison.OrdinalIgnoreCase) < 0)
-                                continue;
-
-                            sbName.Clear();
-                            uint rType, rReq;
-                            if (SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x0C, out rType, sbName, (uint)sbName.Capacity, out rReq) && sbName.Length > 0)
+                            int pct = isKbSlot ? rep[slotPid == 0x1B06 ? 11 : 6] : rep[5];
+                            bool chg = isKbSlot ? (rep[9] == 1) : (rep[10] != 0);
+                            if (pct > 0 && pct <= 100)
                             {
-                                addName(sbName.ToString());
+                                string nm = isKbSlot ? ("ROG Omni Keyboard (" + slotPid.ToString("X4") + ")") : ("ROG Omni Mouse (" + slotPid.ToString("X4") + ")");
+                                if (slotPid == 0x1A85) nm = "ROG Azoth";
+                                else if (slotPid == 0x1B42) nm = "ROG Azoth Extreme";
+                                else if (slotPid == 0x1B06) nm = "ROG Falchion RX";
+                                else if (slotPid == 0x1AB0) nm = "ROG Strix Scope II 96";
+                                else if (slotPid == 0x1A72) nm = "ROG Gladius III Aimpoint";
+                                else if (slotPid == 0x1A94) nm = "ROG Harpe Ace";
+                                else if (slotPid == 0x1B68 || slotPid == 0x1B69) nm = "ROG Harpe Ace Extreme";
+                                else if (slotPid == 0x1A68 || slotPid == 0x1A6A) nm = "ROG Keris Aimpoint";
+                                else if (slotPid == 0x1B1A || slotPid == 0x1B18) nm = "ROG Keris II Ace";
+                                if (!addedNames.Contains(nm))
+                                {
+                                    results.Add(new WirelessDeviceReading
+                                    {
+                                        IdKey = string.Format("ROG_{0:X4}_{1}", slotPid, isKbSlot ? "KB" : "MS"),
+                                        Icon = isKbSlot ? "⌨" : "🖱",
+                                        Name = nm,
+                                        Detail = (isKbSlot ? (isEn ? "Keyboard" : "Klavye") : (isEn ? "Mouse" : "Fare")) + " • " + (chg ? (isEn ? "⚡ Charging" : "⚡ Şarjda") : "2.4GHz"),
+                                        PctText = isEn ? (pct + "%") : ("%" + pct),
+                                        BarPct = pct,
+                                        HasBatteryPct = true,
+                                        IsCharging = chg,
+                                        IsFull = (chg && pct >= 100),
+                                        Via = "2.4 GHz",
+                                        KindHint = isKbSlot ? "Keyboard" : "Mouse"
+                                    });
+                                    addedNames.Add(nm);
+                                }
                             }
                         }
                     }
-                    finally { SetupDiDestroyDeviceInfoList(hPnp); }
+                    finally { CloseHandle(hSlot); }
+                }
+            }
+
+            // Direct non-Omni ASUS ROG mice/keyboards (00 12 01 / 00 12 07)
+            Dictionary<ushort, int> directRogScale = new Dictionary<ushort, int>
+            {
+                { 0x1A85, 1 }, { 0x1A83, 1 }, { 0x1C10, 1 }, { 0x1B42, 1 }, { 0x1B3F, 1 },
+                { 0x193E, 1 }, { 0x193C, 1 }, { 0x1AB0, 1 }, { 0x1AAE, 1 },
+                { 0x1A1A, 1 }, { 0x1A18, 1 }, { 0x197F, 1 }, { 0x197D, 1 }, { 0x1A72, 1 }, { 0x1A70, 1 },
+                { 0x1A94, 1 }, { 0x1A92, 1 }, { 0x1A68, 1 }, { 0x1A66, 1 }, { 0x1B18, 1 }, { 0x1B16, 1 },
+                { 0x1979, 1 }, { 0x1977, 1 }, { 0x1AD0, 1 }, { 0x1C69, 1 }, { 0x18E5, 25 }, { 0x18E3, 25 },
+                { 0x1960, 25 }, { 0x195E, 25 }, { 0x1908, 25 }, { 0x1906, 25 }
+            };
+            foreach (HidCollectionInfo c in colls)
+            {
+                int scale;
+                if (c.Vid != 0x0B05 || !directRogScale.TryGetValue(c.Pid, out scale) || claimedVidPids.Contains(((uint)c.Vid << 16) | c.Pid)) continue;
+                bool isKb = (c.Pid == 0x1A85 || c.Pid == 0x1A83 || c.Pid == 0x1C10 || c.Pid == 0x1B42 || c.Pid == 0x1B3F ||
+                             c.Pid == 0x193E || c.Pid == 0x193C || c.Pid == 0x1AB0 || c.Pid == 0x1AAE);
+                string lp = (c.Path ?? "").ToLowerInvariant();
+                if (c.UsagePage < 0xFF00 || c.OutLen == 0) continue;
+                if (lp.IndexOf(isKb ? "&mi_01" : "&mi_00", StringComparison.Ordinal) < 0) continue;
+                IntPtr hR = CreateFile(c.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                if (hR == IntPtr.Zero || hR == new IntPtr(-1)) continue;
+                try
+                {
+                    byte[] rep;
+                    if (QueryRogReport(hR, 0x00, 0x12, isKb ? (byte)0x01 : (byte)0x07, out rep) == 1 && rep != null)
+                    {
+                        int off = (c.Pid == 0x193E || c.Pid == 0x193C) ? 11 : (isKb ? 6 : 5);
+                        int pct = rep[off] * scale;
+                        bool chg = isKb ? (rep[9] == 1) : (rep[10] != 0);
+                        if (pct > 0 && pct <= 100)
+                        {
+                            claimDev(c.Vid, c.Pid, c.ContainerId);
+                            string nm = Regex.Replace(ReadUsbProductName(c.Path, isKb ? "ASUS ROG Keyboard" : "ASUS ROG Mouse"), "(?i)\\s*(2\\.4g\\s*)?(dongle|receiver)$", "").Trim();
+                            if (!addedNames.Contains(nm))
+                            {
+                                results.Add(new WirelessDeviceReading
+                                {
+                                    IdKey = string.Format("ROG_{0:X4}", c.Pid),
+                                    Icon = isKb ? "⌨" : "🖱",
+                                    Name = nm,
+                                    Detail = (isKb ? (isEn ? "Keyboard" : "Klavye") : (isEn ? "Mouse" : "Fare")) + " • " + (chg ? (isEn ? "⚡ Charging" : "⚡ Şarjda") : "2.4GHz"),
+                                    PctText = isEn ? (pct + "%") : ("%" + pct),
+                                    BarPct = pct,
+                                    HasBatteryPct = true,
+                                    IsCharging = chg,
+                                    IsFull = (chg && pct >= 100),
+                                    Via = "2.4 GHz",
+                                    KindHint = isKb ? "Keyboard" : "Mouse"
+                                });
+                                addedNames.Add(nm);
+                            }
+                        }
+                    }
+                }
+                finally { CloseHandle(hR); }
+            }
+        }
+
+        private static void PollPhoneLink(bool isEn, HashSet<string> addedNames, List<WirelessDeviceReading> results)
+        {
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(localApp)) return;
+                string path = System.IO.Path.Combine(localApp, @"Packages\Microsoft.YourPhone_8wekyb3d8bbwe\LocalState\StartMenu\StartMenuCompanion.json");
+                if (!File.Exists(path)) return;
+                FileInfo fi = new FileInfo(path);
+                if (fi.Length <= 0 || fi.Length > 4 * 1024 * 1024) return;
+                string json = File.ReadAllText(path, Encoding.UTF8);
+                Match spk = Regex.Match(json, @"""speak""\s*:\s*""([^""]{3,180})""");
+                if (!spk.Success) return;
+                string speakText = Regex.Unescape(spk.Groups[1].Value);
+                string phoneName = "";
+                if (speakText.EndsWith(" - Connected to your PC", StringComparison.Ordinal))
+                    phoneName = speakText.Substring(0, speakText.Length - " - Connected to your PC".Length).Trim();
+                else if (speakText.EndsWith(" - Bilgisayarınıza bağlandı", StringComparison.OrdinalIgnoreCase))
+                    phoneName = speakText.Substring(0, speakText.Length - " - Bilgisayarınıza bağlandı".Length).Trim();
+                if (string.IsNullOrEmpty(phoneName)) return;
+
+                Match bat = Regex.Match(json, @"""tooltip""\s*:\s*""Battery\s+(\d{1,3})%\s+remaining(,\s*charging)?""");
+                if (!bat.Success)
+                    bat = Regex.Match(json, @"""tooltip""\s*:\s*""Pil\s*%?\s*(\d{1,3})%?\s*(?:kaldı|şarj oluyor)""");
+                if (!bat.Success) return;
+                int pct;
+                if (!int.TryParse(bat.Groups[1].Value, out pct) || pct <= 0 || pct > 100) return;
+                bool chg = (bat.Groups.Count > 2 && bat.Groups[2].Success) || bat.Value.IndexOf("şarj", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool stale = (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalHours > 3.0;
+                if (!addedNames.Contains(phoneName))
+                {
+                    string lbl = isEn ? "Phone" : "Telefon";
+                    results.Add(new WirelessDeviceReading
+                    {
+                        IdKey = "PHONELINK_" + phoneName.ToLowerInvariant(),
+                        Icon = "📱",
+                        Name = phoneName,
+                        Detail = stale ? (lbl + " • " + (isEn ? "Stale" : "Eski Veri")) : (chg ? (lbl + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (lbl + " • Phone Link")),
+                        PctText = isEn ? (pct + "%") : ("%" + pct),
+                        BarPct = pct,
+                        HasBatteryPct = true,
+                        IsCharging = chg,
+                        IsAsleep = stale,
+                        IsFull = (chg && pct >= 100),
+                        Via = "Phone Link",
+                        KindHint = "Phone"
+                    });
+                    addedNames.Add(phoneName);
                 }
             }
             catch { }
-            return names;
         }
 
         private static bool IsGenericHidBatteryUsage(ushort page, ushort usage)
@@ -2524,6 +3562,11 @@ namespace OpenWidget
         }
 
         public static List<WirelessDeviceReading> ScanActiveWirelessDevices(bool isEn, Dictionary<string, int> lastKnownPcts, Dictionary<string, string> lastKnownHz)
+        {
+            return ScanActiveWirelessDevices(isEn, lastKnownPcts, lastKnownHz, false);
+        }
+
+        public static List<WirelessDeviceReading> ScanActiveWirelessDevices(bool isEn, Dictionary<string, int> lastKnownPcts, Dictionary<string, string> lastKnownHz, bool includePhoneLink)
         {
             List<WirelessDeviceReading> results = new List<WirelessDeviceReading>();
             HashSet<string> addedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2538,7 +3581,241 @@ namespace OpenWidget
             };
 
             List<HidCollectionInfo> colls = EnumHidCollections();
-            List<string> knownPnpNames = CollectKnownWirelessPnpNames();
+
+            // Single-pass Classic Bluetooth + PnP Device Snapshot (reused by dongle names, RFCOMM audio, and Stage 2 PnP battery scan)
+            Dictionary<string, bool> btConnByMac = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, bool> btConnByName = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            QueryClassicBluetoothStates(out btConnByMac, out btConnByName);
+
+            List<string> knownPnpNames = new List<string>();
+            HashSet<string> knownPnpSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string> addKnownName = (n) =>
+            {
+                if (string.IsNullOrWhiteSpace(n)) return;
+                string s = StripAudioProfileSuffixes(n);
+                if (!string.IsNullOrEmpty(s) && !IsGenericBluetoothNodeName(s) && knownPnpSeen.Add(s))
+                    knownPnpNames.Add(s);
+            };
+            foreach (string k in btConnByName.Keys) addKnownName(k);
+
+            Dictionary<string, PnpBatteryCandidate> byContainer = new Dictionary<string, PnpBatteryCandidate>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<Guid, bool> containerConn = new Dictionary<Guid, bool>();
+            Dictionary<Guid, string> containerBaseNames = new Dictionary<Guid, string>();
+            Dictionary<Guid, uint> containerCod = new Dictionary<Guid, uint>();
+            Dictionary<Guid, string> containerCat = new Dictionary<Guid, string>();
+            Dictionary<string, RfcommBtTarget> rfcommTargets = new Dictionary<string, RfcommBtTarget>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<ulong, List<Guid>> soundcoreSvcsByAddr = new Dictionary<ulong, List<Guid>>();
+            HashSet<string> sonyMacs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                IntPtr hPnp = SetupDiGetClassDevsAll(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x02 | 0x04);
+                if (hPnp != IntPtr.Zero && hPnp != new IntPtr(-1))
+                {
+                    try
+                    {
+                        SP_DEVINFO_DATA devInfo = new SP_DEVINFO_DATA { cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA)) };
+                        DEVPROPKEY batKey = new DEVPROPKEY { fmtid = new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5"), pid = 2 };
+                        DEVPROPKEY isConnKey = new DEVPROPKEY { fmtid = new Guid("83DA6326-97A6-4088-9453-A1923F573B29"), pid = 15 };
+                        DEVPROPKEY containerKey = new DEVPROPKEY { fmtid = new Guid("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C"), pid = 2 };
+                        DEVPROPKEY hwIdsKey = new DEVPROPKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 3 };
+                        DEVPROPKEY codKey = new DEVPROPKEY { fmtid = new Guid("2BD67D8B-8BEB-48D5-87E0-6CDA3428040A"), pid = 10 };
+                        DEVPROPKEY btAddrKey = new DEVPROPKEY { fmtid = new Guid("2BD67D8B-8BEB-48D5-87E0-6CDA3428040A"), pid = 1 };
+                        DEVPROPKEY btSvcKey = new DEVPROPKEY { fmtid = new Guid("2BD67D8B-8BEB-48D5-87E0-6CDA3428040A"), pid = 2 };
+                        DEVPROPKEY catKey = new DEVPROPKEY { fmtid = new Guid("78C34FC8-104A-4ACA-9EA4-524D52996E57"), pid = 90 };
+
+                        byte[] propBuf = new byte[1024];
+                        StringBuilder sbInst = new StringBuilder(512);
+                        StringBuilder sbName = new StringBuilder(256);
+                        StringBuilder sbClass = new StringBuilder(128);
+                        StringBuilder sbEnum = new StringBuilder(128);
+
+                        uint idx = 0;
+                        while (SetupDiEnumDeviceInfo(hPnp, idx, ref devInfo))
+                        {
+                            idx++;
+                            uint propType, reqSize;
+                            sbInst.Clear();
+                            int instReq;
+                            SetupDiGetDeviceInstanceIdW(hPnp, ref devInfo, sbInst, sbInst.Capacity, out instReq);
+                            string instId = sbInst.ToString().Trim();
+
+                            if (instId.StartsWith("BTH", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string upInst = instId.ToUpperInvariant();
+                                if (upInst.IndexOf("_VID&0002054C_", StringComparison.Ordinal) >= 0 || upInst.IndexOf("_VID&0001054C_", StringComparison.Ordinal) >= 0)
+                                {
+                                    int tail = upInst.LastIndexOf("_C00000000", StringComparison.Ordinal);
+                                    if (tail >= 12) sonyMacs.Add(upInst.Substring(tail - 12, 12));
+                                }
+                                if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref btSvcKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 16)
+                                {
+                                    byte[] sg = new byte[16];
+                                    Array.Copy(propBuf, 0, sg, 0, 16);
+                                    Guid svc = new Guid(sg);
+                                    uint d1 = (uint)BitConverter.ToInt32(sg, 0);
+                                    ushort d2 = BitConverter.ToUInt16(sg, 4);
+                                    ushort d3 = BitConverter.ToUInt16(sg, 6);
+                                    if (d1 == 0x0CF12D31u && d2 == 0xFAC3 && d3 == 0x4553 && sg[8] == 0xBD && sg[9] == 0x80 && sg[10] == 0xD6 && sg[11] == 0x83 && sg[12] == 0x2E && (sg[13] & 0xF0) == 0x70)
+                                    {
+                                        if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref btAddrKey, out propType, propBuf, 64, out reqSize, 0) && reqSize >= 4)
+                                        {
+                                            string aStr = Encoding.Unicode.GetString(propBuf, 0, (int)Math.Min(reqSize, 64u)).TrimEnd('\0', ' ');
+                                            ulong aVal;
+                                            if (ulong.TryParse(aStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out aVal) && aVal != 0)
+                                            {
+                                                List<Guid> gl;
+                                                if (!soundcoreSvcsByAddr.TryGetValue(aVal, out gl)) { gl = new List<Guid>(); soundcoreSvcsByAddr[aVal] = gl; }
+                                                gl.Add(svc);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Guid containerId = Guid.Empty;
+                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref containerKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 16)
+                            {
+                                byte[] gBytes = new byte[16];
+                                Array.Copy(propBuf, 0, gBytes, 0, 16);
+                                containerId = new Guid(gBytes);
+                            }
+
+                            sbName.Clear();
+                            uint regType, regReq;
+                            if (!SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x0C, out regType, sbName, (uint)sbName.Capacity, out regReq) || sbName.Length == 0)
+                            {
+                                sbName.Clear();
+                                SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x00, out regType, sbName, (uint)sbName.Capacity, out regReq);
+                            }
+                            string devName = sbName.ToString().Trim();
+
+                            if ((instId.StartsWith("BTH", StringComparison.OrdinalIgnoreCase) ||
+                                 instId.IndexOf("VID_373B", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                 instId.IndexOf("VID_3554", StringComparison.OrdinalIgnoreCase) >= 0) && !string.IsNullOrEmpty(devName))
+                            {
+                                addKnownName(devName);
+                            }
+
+                            bool hasConnProp = false;
+                            bool connVal = true;
+                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref isConnKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1)
+                            {
+                                hasConnProp = true;
+                                connVal = (propBuf[0] != 0);
+                            }
+
+                            if (instId.StartsWith(@"BTHENUM\DEV_", StringComparison.OrdinalIgnoreCase) ||
+                                instId.StartsWith(@"BTHLE\DEV_", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (containerId != Guid.Empty)
+                                {
+                                    if (!string.IsNullOrEmpty(devName) && !IsGenericBluetoothNodeName(devName) && !containerBaseNames.ContainsKey(containerId))
+                                    {
+                                        string baseClean = StripAudioProfileSuffixes(devName);
+                                        if (!string.IsNullOrEmpty(baseClean)) containerBaseNames[containerId] = baseClean;
+                                    }
+                                    if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref codKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 4)
+                                    {
+                                        containerCod[containerId] = BitConverter.ToUInt32(propBuf, 0);
+                                    }
+                                    if (!containerCat.ContainsKey(containerId) &&
+                                        SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref catKey, out propType, propBuf, (uint)propBuf.Length, out reqSize, 0) && reqSize >= 4)
+                                    {
+                                        string rawCat = Encoding.Unicode.GetString(propBuf, 0, (int)Math.Min(reqSize, (uint)propBuf.Length));
+                                        int nul = rawCat.IndexOf('\0');
+                                        if (nul >= 0) rawCat = rawCat.Substring(0, nul);
+                                        if (!string.IsNullOrWhiteSpace(rawCat)) containerCat[containerId] = rawCat.Trim();
+                                    }
+                                    if (hasConnProp)
+                                    {
+                                        bool prevC = false;
+                                        containerConn.TryGetValue(containerId, out prevC);
+                                        containerConn[containerId] = prevC || connVal;
+                                    }
+                                }
+
+                                if (connVal && instId.StartsWith(@"BTHENUM\DEV_", StringComparison.OrdinalIgnoreCase) && instId.Length >= 24 && !string.IsNullOrEmpty(devName))
+                                {
+                                    string hex = instId.Substring(12, 12).ToUpperInvariant();
+                                    ulong bAddr;
+                                    if (ulong.TryParse(hex, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out bAddr) && bAddr != 0)
+                                    {
+                                        string cleanBt = StripAudioProfileSuffixes(devName);
+                                        string lowBt = cleanBt.ToLowerInvariant();
+                                        bool isBuds = lowBt.Contains("buds") && !lowBt.Contains("gamebuds");
+                                        bool isSoundcore = lowBt.Contains("soundcore") || lowBt.Contains("anker") || lowBt.Contains("liberty ") || lowBt.Contains("space q") || lowBt.Contains("space one") || lowBt.Contains("life q");
+                                        rfcommTargets[hex] = new RfcommBtTarget
+                                        {
+                                            Addr = bAddr,
+                                            AddrHex = hex,
+                                            Name = cleanBt,
+                                            ContainerId = containerId,
+                                            IsGalaxyBuds = isBuds,
+                                            IsSoundcore = isSoundcore
+                                        };
+                                    }
+                                }
+                            }
+
+                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref batKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1 && (propType == 3 || propType == 7))
+                            {
+                                int pct = (propType == 7 && reqSize >= 4) ? (int)BitConverter.ToUInt32(propBuf, 0) : (int)propBuf[0];
+                                if (pct >= 1 && pct <= 100)
+                                {
+                                    uint cmStatus = 0, cmProblem = 0;
+                                    bool cmOk = false;
+                                    try { cmOk = (CM_Get_DevNode_Status(out cmStatus, out cmProblem, devInfo.DevInst, 0) == 0); } catch { }
+                                    if (cmOk && (cmStatus & 0x00000400u) != 0) continue; // DN_HAS_PROBLEM
+
+                                    sbClass.Clear();
+                                    SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x07, out regType, sbClass, (uint)sbClass.Capacity, out regReq);
+                                    sbEnum.Clear();
+                                    SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x16, out regType, sbEnum, (uint)sbEnum.Capacity, out regReq);
+
+                                    string hwIds = "";
+                                    if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref hwIdsKey, out propType, propBuf, (uint)propBuf.Length, out reqSize, 0) && reqSize > 0)
+                                    {
+                                        int byteLen = (int)Math.Min(reqSize, (uint)propBuf.Length);
+                                        hwIds = Encoding.Unicode.GetString(propBuf, 0, byteLen).Replace('\0', ' ').Trim();
+                                    }
+
+                                    string cKey = (containerId != Guid.Empty) ? containerId.ToString("N") : instId;
+                                    PnpBatteryCandidate prev;
+                                    if (byContainer.TryGetValue(cKey, out prev) && prev.IsConnected && !connVal) continue;
+
+                                    byContainer[cKey] = new PnpBatteryCandidate
+                                    {
+                                        RawName = devName,
+                                        DevClass = sbClass.ToString().Trim(),
+                                        InstanceId = instId,
+                                        Enumerator = sbEnum.ToString().Trim(),
+                                        HardwareIds = hwIds,
+                                        ContainerId = containerId,
+                                        Pct = pct,
+                                        IsConnected = connVal
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    finally { SetupDiDestroyDeviceInfoList(hPnp); }
+                }
+            }
+            catch { }
+
+            List<RfcommBtTarget> activeRfcommTargets = new List<RfcommBtTarget>();
+            foreach (RfcommBtTarget t in rfcommTargets.Values)
+            {
+                if (sonyMacs.Contains(t.AddrHex)) t.IsSony = true;
+                List<Guid> svcs;
+                if (soundcoreSvcsByAddr.TryGetValue(t.Addr, out svcs) && svcs.Count > 0)
+                {
+                    t.IsSoundcore = true;
+                    t.SoundcoreVendorGuid = svcs[0];
+                }
+                if (t.IsSony || t.IsGalaxyBuds || t.IsSoundcore) activeRfcommTargets.Add(t);
+            }
 
             // 1A. ATK NearLink BITMOUSE (373B:1216/124C/1154/124F/1155) & 8K Nano Dongle (373B:1178)
             foreach (HidCollectionInfo c in colls)
@@ -2568,7 +3845,7 @@ namespace OpenWidget
 
                                 string icon, typeLabel;
                                 ClassifyDeviceTypeAndIcon(cleanName, "Mouse", isEn, out icon, out typeLabel);
-                                string proto = (c.Pid == 0x124C || isZeroCable) ? "USB" : "2.4GHz";
+                                string proto = (c.Pid == 0x124C || isZeroCable) ? "USB" : "2.4 GHz";
                                 string det = isCharging
                                     ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda"))
                                     : (typeLabel + " • " + proto);
@@ -2582,7 +3859,10 @@ namespace OpenWidget
                                     Detail = det,
                                     PctText = isEn ? (level + "%") : ("%" + level),
                                     BarPct = level,
-                                    IsCharging = isCharging
+                                    IsCharging = isCharging,
+                                    IsFull = (isCharging && level >= 100),
+                                    Via = proto,
+                                    KindHint = "Mouse"
                                 });
                                 addedNames.Add(cleanName);
                             }
@@ -2624,7 +3904,10 @@ namespace OpenWidget
                                             Detail = isCharging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • 2.4GHz"),
                                             PctText = isEn ? (level + "%") : ("%" + level),
                                             BarPct = level,
-                                            IsCharging = isCharging
+                                            IsCharging = isCharging,
+                                            IsFull = (isCharging && level >= 100),
+                                            Via = "2.4 GHz",
+                                            KindHint = "Mouse"
                                         });
                                         addedNames.Add(cleanName);
                                     }
@@ -2715,7 +3998,10 @@ namespace OpenWidget
                                 Detail = det,
                                 PctText = isEn ? (pct + "%") : ("%" + pct),
                                 BarPct = pct,
-                                IsCharging = charging
+                                IsCharging = charging,
+                                IsFull = (charging && pct >= 100),
+                                Via = "2.4 GHz",
+                                KindHint = "Mouse"
                             });
                             addedNames.Add(cleanName);
                         }
@@ -2731,7 +4017,9 @@ namespace OpenWidget
                                 PctText = isEn ? (lastPct + "%") : ("%" + lastPct),
                                 BarPct = lastPct,
                                 IsCharging = false,
-                                IsAsleep = true
+                                IsAsleep = true,
+                                Via = "2.4 GHz",
+                                KindHint = "Mouse"
                             });
                             addedNames.Add(cleanName);
                         }
@@ -2740,33 +4028,100 @@ namespace OpenWidget
                 }
             }
 
-            // 1C. SteelSeries Wireless Headsets (VID 1038) via Direct HID 2.4GHz Dongle
+            // 1C. SteelSeries Wireless Headsets & Mice (VID 1038) via Direct HID
             foreach (HidCollectionInfo c in colls)
             {
                 if (c.Vid != 0x1038 || claimedVidPids.Contains(vpKey(c.Vid, c.Pid))) continue;
                 bool isNovaColl = (c.UsagePage == 0xFFC0 && c.Usage == 0x0001 && c.OutLen > 0 && c.InLen >= 7);
                 bool isArctisColl = (c.UsagePage == 0xFF43 && c.Usage == 0x0202 && c.OutLen > 0 && c.InLen >= 4);
-                if (!isNovaColl && !isArctisColl) continue;
+                bool isNovaPro = ((c.Pid == 0x12E0 || c.Pid == 0x12E5 || c.Pid == 0x225D) && c.Path.IndexOf("&mi_04", StringComparison.OrdinalIgnoreCase) >= 0 && c.OutLen > 0);
+                bool isSsMouse = ((c.Pid == 0x1838 || c.Pid == 0x183A || c.Pid == 0x1878 || c.Pid == 0x187A || c.Pid == 0x1890 || c.Pid == 0x1892 ||
+                                   c.Pid == 0x1852 || c.Pid == 0x1854 || c.Pid == 0x185C || c.Pid == 0x185E || c.Pid == 0x1858 || c.Pid == 0x185A ||
+                                   c.Pid == 0x1840 || c.Pid == 0x1842 || c.Pid == 0x1848 || c.Pid == 0x184A || c.Pid == 0x1830 || c.Pid == 0x1872 ||
+                                   c.Pid == 0x172B || c.Pid == 0x1726) &&
+                                   c.OutLen > 0 && c.Path.IndexOf((c.Pid == 0x172B || c.Pid == 0x1726) ? "&mi_00" : "&mi_03", StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!isNovaColl && !isArctisColl && !isNovaPro && !isSsMouse) continue;
 
                 IntPtr hSs = CreateFile(c.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
                 if (hSs == IntPtr.Zero || hSs == new IntPtr(-1)) continue;
                 try
                 {
-                    int pct = 0;
-                    bool charging = false;
-                    bool connected = false;
-                    string cleanName = Regex.Replace(ReadUsbProductName(c.Path, "SteelSeries Headset"), "(?i)\\s*(dongle|receiver|transmitter)", "").Trim();
-                    if (string.IsNullOrEmpty(cleanName)) cleanName = "SteelSeries Headset";
+                    int pct = 0, lPct = -1, rPct = -1;
+                    bool charging = false, connected = false, isFull = false;
+                    string kindHint = isSsMouse ? "Mouse" : "Headset";
+                    string icon = isSsMouse ? "🖱" : "🎧";
+                    string via = "2.4 GHz";
+                    string cleanName = Regex.Replace(ReadUsbProductName(c.Path, isSsMouse ? "SteelSeries Mouse" : "SteelSeries Headset"), "(?i)\\s*(dongle|receiver|transmitter)", "").Trim();
+                    if (string.IsNullOrEmpty(cleanName)) cleanName = isSsMouse ? "SteelSeries Mouse" : "SteelSeries Headset";
 
-                    if (isNovaColl)
+                    if (isSsMouse)
+                    {
+                        if (c.Pid == 0x1830 || c.Pid == 0x1872 || c.Pid == 0x172B || c.Pid == 0x1726)
+                        {
+                            byte[] tx = new byte[] { 0x00, 0xAA, 0x01 };
+                            byte[] rx;
+                            if (OverlappedHidReadWithRetry(hSs, tx, Math.Max(4, (int)c.InLen), out rx, r => r.Length >= 3, 300))
+                            {
+                                pct = Math.Max(0, Math.Min(100, (int)rx[0]));
+                                charging = rx[2] != 0;
+                                connected = pct > 0;
+                                if (c.Pid == 0x172B) via = "USB";
+                            }
+                        }
+                        else
+                        {
+                            bool wired = (c.Pid == 0x183A || c.Pid == 0x187A || c.Pid == 0x1892 || c.Pid == 0x1854 || c.Pid == 0x185E || c.Pid == 0x185A || c.Pid == 0x1842 || c.Pid == 0x184A);
+                            bool gen2 = (c.Pid == 0x1890 || c.Pid == 0x1892);
+                            if (wired) via = "USB";
+                            byte[] rx;
+                            if (QuerySteelSeriesEcho(hSs, wired ? (byte)0x92 : (byte)0xD2, out rx) && rx.Length >= (gen2 ? 3 : 2))
+                            {
+                                if (gen2 && rx[1] <= 0x02 && rx[2] <= 100 && !(!wired && rx[1] == 0 && rx[2] == 0))
+                                {
+                                    pct = rx[2];
+                                    charging = (rx[1] != 0);
+                                    isFull = (rx[1] == 2);
+                                    connected = pct > 0;
+                                }
+                                else if (!gen2 && (rx[1] & 0x7F) >= 1 && (rx[1] & 0x7F) <= 21)
+                                {
+                                    pct = ((rx[1] & 0x7F) - 1) * 5;
+                                    charging = (rx[1] & 0x80) != 0;
+                                    connected = pct > 0;
+                                }
+                            }
+                        }
+                    }
+                    else if (isNovaPro)
+                    {
+                        byte[] tx = new byte[Math.Max(2, (int)c.OutLen)];
+                        tx[0] = 0x06; tx[1] = 0xB0;
+                        byte[] rx;
+                        if (OverlappedHidReadWithRetry(hSs, tx, Math.Max(16, (int)c.InLen), out rx, r => r.Length >= 16, 450))
+                        {
+                            connected = rx[15] != 0x01;
+                            charging = rx[15] == 0x02;
+                            if (connected && rx[6] <= 8) pct = (int)Math.Round(rx[6] * 100.0 / 8.0);
+                            cleanName = "SteelSeries Arctis Nova Pro Wireless";
+                        }
+                    }
+                    else if (isNovaColl)
                     {
                         byte[] tx = new byte[c.OutLen];
-                        tx[0] = 0x00;
-                        tx[1] = 0xB0;
+                        tx[0] = 0x00; tx[1] = 0xB0;
                         byte[] rx;
                         if (OverlappedHidReadWithRetry(hSs, tx, c.InLen, out rx, r => r.Length >= 7 && r[0] == 0xB0, 500))
                         {
-                            if (c.Pid == 0x220E || c.Pid == 0x2212 || c.Pid == 0x2216 || c.Pid == 0x2236)
+                            if (c.Pid == 0x230A || c.Pid == 0x2317)
+                            {
+                                lPct = (rx[3] == 0x03 && rx[5] <= 100) ? (int)rx[5] : -1;
+                                rPct = (rx[4] == 0x03 && rx[6] <= 100) ? (int)rx[6] : -1;
+                                pct = (lPct >= 0 && rPct >= 0) ? Math.Min(lPct, rPct) : (lPct >= 0 ? lPct : rPct);
+                                connected = pct > 0;
+                                kindHint = "Earbuds";
+                                cleanName = c.Pid == 0x2317 ? "SteelSeries Arctis GameBuds X" : "SteelSeries Arctis GameBuds";
+                            }
+                            else if (c.Pid == 0x220E || c.Pid == 0x2212 || c.Pid == 0x2216 || c.Pid == 0x2236)
                             {
                                 connected = rx[1] != 0x01;
                                 pct = Math.Max(0, Math.Min(100, (int)Math.Round(rx[2] * 25.0)));
@@ -2812,15 +4167,24 @@ namespace OpenWidget
                     claimDev(c.Vid, c.Pid, c.ContainerId);
                     if (connected && pct > 0 && pct <= 100 && !addedNames.Contains(cleanName))
                     {
+                        string tLbl = isSsMouse ? (isEn ? "Mouse" : "Fare") : (isEn ? "Headset" : "Kulaklık");
+                        string det = (lPct >= 0 || rPct >= 0)
+                            ? ("2.4GHz • " + string.Format("L {0} R {1}", lPct >= 0 ? (lPct + "%") : "-", rPct >= 0 ? (rPct + "%") : "-"))
+                            : (charging ? (tLbl + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (tLbl + " • " + via.Replace(" ", "")));
                         results.Add(new WirelessDeviceReading
                         {
                             IdKey = "HID_1038_" + c.Pid.ToString("X4"),
-                            Icon = "🎧",
+                            Icon = icon,
                             Name = cleanName,
-                            Detail = charging ? (isEn ? "Headset • ⚡ Charging" : "Kulaklık • ⚡ Şarjda") : (isEn ? "Headset • 2.4GHz" : "Kulaklık • 2.4GHz"),
+                            Detail = det,
                             PctText = isEn ? (pct + "%") : ("%" + pct),
                             BarPct = pct,
-                            IsCharging = charging
+                            IsCharging = charging,
+                            IsFull = isFull || (charging && pct >= 100),
+                            Via = via,
+                            KindHint = kindHint,
+                            LeftPct = lPct,
+                            RightPct = rPct
                         });
                         addedNames.Add(cleanName);
                     }
@@ -2828,13 +4192,153 @@ namespace OpenWidget
                 finally { CloseHandle(hSs); }
             }
 
-            // 1D. HyperX / HP Wireless Headsets (VID 03F0 / 0951, MI_03 Col01, Report 0x66)
+            // 1D. HyperX / HP Wireless Headsets & Mice (VID 03F0 / 0951)
             foreach (HidCollectionInfo c in colls)
             {
+                if (c.Vid != 0x03F0 && c.Vid != 0x0951) continue;
+                if (claimedVidPids.Contains(vpKey(c.Vid, c.Pid))) continue;
+                string lp = (c.Path ?? "").ToLowerInvariant();
+
+                // Kingston Cloud II (0951:1718 on FF13:0001) requiring report-6 input pre-read prime
+                if (c.Vid == 0x0951 && c.Pid == 0x1718 && c.UsagePage == 0xFF13 && c.Usage == 0x0001)
+                {
+                    claimDev(c.Vid, c.Pid, c.ContainerId);
+                    IntPtr hK = CreateFile(c.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                    if (hK != IntPtr.Zero && hK != new IntPtr(-1))
+                    {
+                        try
+                        {
+                            byte[] prime = new byte[Math.Max(64, (int)c.InLen)];
+                            prime[0] = 0x06;
+                            HidD_GetInputReport(hK, prime, (uint)prime.Length);
+                            byte[] tx = new byte[Math.Max(17, (int)c.OutLen)];
+                            tx[0] = 0x06; tx[2] = 0x02; tx[4] = 0x9A; tx[7] = 0x68; tx[8] = 0x4A; tx[9] = 0x8E; tx[10] = 0x0A; tx[14] = 0xBB; tx[15] = 0x02;
+                            byte[] rx;
+                            if (OverlappedHidReadWithRetry(hK, tx, Math.Max(8, (int)c.InLen), out rx, r => r.Length >= 8 && r[0] == 0x0B && r[2] == 0xBB && r[3] == 0x02, 500))
+                            {
+                                int pct = rx[7];
+                                if (pct > 0 && pct <= 100 && !addedNames.Contains("HyperX Cloud II Wireless"))
+                                {
+                                    results.Add(new WirelessDeviceReading
+                                    {
+                                        IdKey = "HID_0951_1718",
+                                        Icon = "🎧",
+                                        Name = "HyperX Cloud II Wireless",
+                                        Detail = isEn ? "Headset • 2.4GHz" : "Kulaklık • 2.4GHz",
+                                        PctText = isEn ? (pct + "%") : ("%" + pct),
+                                        BarPct = pct,
+                                        Via = "2.4 GHz",
+                                        KindHint = "Headset"
+                                    });
+                                    addedNames.Add("HyperX Cloud II Wireless");
+                                }
+                            }
+                        }
+                        finally { CloseHandle(hK); }
+                    }
+                    continue;
+                }
+
+                // Pulsefire Haste 2 / Core / Mini / Saga Pro (03F0: 0F98/0D97/0AB5/0DA0/06BF) & Original (028E/048E)
+                bool isHaste2 = (c.Vid == 0x03F0 && (c.Pid == 0x0F98 || c.Pid == 0x0D97 || c.Pid == 0x0AB5 || c.Pid == 0x0DA0 || c.Pid == 0x06BF) && c.UsagePage == 0xFF00 && c.OutLen >= 64);
+                bool isHaste1 = (c.Vid == 0x03F0 && (c.Pid == 0x028E || c.Pid == 0x048E) && c.OutLen >= 64 && lp.IndexOf("&mi_02", StringComparison.Ordinal) >= 0);
+                if (isHaste2 || isHaste1)
+                {
+                    claimDev(c.Vid, c.Pid, c.ContainerId);
+                    IntPtr hM = CreateFile(c.Path, 0xC0000000U, 3, IntPtr.Zero, 3, 0x40000000U, IntPtr.Zero);
+                    if (hM != IntPtr.Zero && hM != new IntPtr(-1))
+                    {
+                        try
+                        {
+                            if (isHaste1)
+                            {
+                                byte[] tx = new byte[Math.Max(64, (int)c.OutLen)];
+                                tx[0] = 0x00; tx[1] = 0x51;
+                                byte[] rx;
+                                if (OverlappedHidReadWithRetry(hM, tx, Math.Max(64, (int)c.InLen), out rx, r => r.Length >= 6 && r[0] == 0x51, 500) && rx[4] >= 1 && rx[4] <= 100)
+                                {
+                                    int pct = rx[4];
+                                    bool chg = (rx[5] == 1 || rx[5] == 2);
+                                    string nm = "HyperX Pulsefire Haste Wireless";
+                                    if (!addedNames.Contains(nm))
+                                    {
+                                        results.Add(new WirelessDeviceReading
+                                        {
+                                            IdKey = "HID_03F0_HASTE1",
+                                            Icon = "🖱",
+                                            Name = nm,
+                                            Detail = (isEn ? "Mouse • " : "Fare • ") + (chg ? (isEn ? "⚡ Charging" : "⚡ Şarjda") : (c.Pid == 0x048E ? "USB" : "2.4GHz")),
+                                            PctText = isEn ? (pct + "%") : ("%" + pct),
+                                            BarPct = pct,
+                                            IsCharging = chg,
+                                            IsFull = (rx[5] == 2 || (chg && pct >= 100)),
+                                            Via = c.Pid == 0x048E ? "USB" : "2.4 GHz",
+                                            KindHint = "Mouse"
+                                        });
+                                        addedNames.Add(nm);
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                bool wired = (c.Pid == 0x0D97);
+                                byte[] linkRx;
+                                bool linkKnown = OverlappedHidReadWithRetry(hM, new byte[] { 0x52, 0x01 }, 64, out linkRx, r => r.Length >= 8 && r[0] == 0x53 && r[1] == 0x01, 350);
+                                bool linked = wired || !linkKnown || linkRx[2] != 0;
+                                ulong nowTick = GetTickCount64();
+                                if (!linked) hyperxHaste2LinkUpTick = 0;
+                                else if (hyperxHaste2LinkUpTick == 0) hyperxHaste2LinkUpTick = hyperxHaste2PolledOnce ? nowTick : (nowTick - 6000UL);
+                                hyperxHaste2PolledOnce = true;
+                                if (linked && (nowTick - hyperxHaste2LinkUpTick) >= 6000UL)
+                                {
+                                    for (int attempt = 0; attempt < 3; attempt++)
+                                    {
+                                        byte[] batRx;
+                                        bool waking = false;
+                                        bool got = OverlappedHidReadWithRetry(hM, new byte[] { 0x50, 0x02 }, 64, out batRx, r =>
+                                        {
+                                            if (r.Length > 0 && r[0] == 0xFF) { waking = true; return true; }
+                                            return r.Length >= 8 && r[0] == 0x51 && r[1] == 0x02;
+                                        }, 450);
+                                        if (got && !waking && batRx[2] >= 1 && batRx[2] <= 100)
+                                        {
+                                            int pct = batRx[2];
+                                            bool chg = (batRx[3] == 1 || batRx[3] == 2);
+                                            string nm = c.Pid == 0x0AB5 ? "HyperX Pulsefire Haste 2 Core" : (c.Pid == 0x0DA0 ? "HyperX Pulsefire Haste 2 Mini" : (c.Pid == 0x06BF ? "HyperX Pulsefire Saga Pro" : "HyperX Pulsefire Haste 2 Wireless"));
+                                            if (!addedNames.Contains(nm))
+                                            {
+                                                results.Add(new WirelessDeviceReading
+                                                {
+                                                    IdKey = "HID_03F0_" + (wired ? "0F98" : c.Pid.ToString("X4")),
+                                                    Icon = "🖱",
+                                                    Name = nm,
+                                                    Detail = (isEn ? "Mouse • " : "Fare • ") + (chg ? (isEn ? "⚡ Charging" : "⚡ Şarjda") : (wired ? "USB" : "2.4GHz")),
+                                                    PctText = isEn ? (pct + "%") : ("%" + pct),
+                                                    BarPct = pct,
+                                                    IsCharging = chg,
+                                                    IsFull = (chg && pct >= 100),
+                                                    Via = wired ? "USB" : "2.4 GHz",
+                                                    KindHint = "Mouse"
+                                                });
+                                                addedNames.Add(nm);
+                                            }
+                                            break;
+                                        }
+                                        if (!got) break;
+                                        Thread.Sleep(30);
+                                    }
+                                }
+                            }
+                        }
+                        finally { CloseHandle(hM); }
+                    }
+                    continue;
+                }
+
+                // Existing Cloud III / HP Cloud II / Cloud Alpha headsets on mi_03 col01
                 if (!((c.Vid == 0x03F0 && (c.Pid == 0x05B7 || (c.Pid & 0xFF00) == 0x0900)) ||
                       (c.Vid == 0x0951 && (c.Pid & 0xFF00) == 0x1700))) continue;
-                if (c.Path.IndexOf("&mi_03&col01", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                if (claimedVidPids.Contains(vpKey(c.Vid, c.Pid))) continue;
+                if (lp.IndexOf("&mi_03&col01", StringComparison.Ordinal) < 0) continue;
 
                 claimDev(c.Vid, c.Pid, c.ContainerId);
                 string rawProd = ReadUsbProductName(c.Path, "HyperX Wireless");
@@ -2870,7 +4374,10 @@ namespace OpenWidget
                                     Detail = isCharging ? (isEn ? "Headset • ⚡ Charging" : "Kulaklık • ⚡ Şarjda") : (isEn ? "Headset • 2.4GHz" : "Kulaklık • 2.4GHz"),
                                     PctText = isEn ? (pct + "%") : ("%" + pct),
                                     BarPct = pct,
-                                    IsCharging = isCharging
+                                    IsCharging = isCharging,
+                                    IsFull = (isCharging && pct >= 100),
+                                    Via = "2.4 GHz",
+                                    KindHint = "Headset"
                                 });
                                 addedNames.Add(cleanName);
                             }
@@ -2895,212 +4402,107 @@ namespace OpenWidget
             // 1I. Nintendo Switch Pro Controller (VID 057E PID 2009 via BT/USB HID)
             try { PollSwitchGamepadsHid(colls, isEn, claimedVidPids, claimDev, addedNames, results); } catch { }
 
-            // 2. Scan Windows Native PnP / Bluetooth / BLE / Dongle Battery Devices (generic.cpp PollBluetooth logic)
+            // 1J. DriverCore / XVI OEM Wireless Mice (LAMZU, Glorious, Hitscan, G-Wolves, WLMouse)
+            try { PollDriverCoreMice(colls, isEn, claimedVidPids, claimDev, lastKnownPcts, addedNames, results); } catch { }
+
+            // 1K. ASUS ROG & ROG Omni Receiver (VID 0B05)
+            try { PollAsusRogHid(colls, isEn, claimedVidPids, claimDev, addedNames, results); } catch { }
+
+            // 2B. Bluetooth RFCOMM Audio Headsets/Earbuds (Samsung Galaxy Buds, Sony WH/WF, Anker Soundcore)
+            try { PollBluetoothRfcommAudio(activeRfcommTargets, isEn, claimedContainers, addedNames, results); } catch { }
+
+            // 2. Scan Windows Native PnP / Bluetooth / BLE / Dongle Battery Devices (single-pass snapshot)
             try
             {
-                Dictionary<string, bool> btConnByMac;
-                Dictionary<string, bool> btConnByName;
-                QueryClassicBluetoothStates(out btConnByMac, out btConnByName);
-
-                IntPtr hPnp = SetupDiGetClassDevsAll(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x02 | 0x04);
-                if (hPnp != IntPtr.Zero && hPnp != new IntPtr(-1))
+                foreach (PnpBatteryCandidate c in byContainer.Values)
                 {
-                    try
+                    if (c.ContainerId != Guid.Empty && claimedContainers.Contains(c.ContainerId)) continue;
+
+                    bool isBt = IsBluetoothTransport(c.Enumerator, c.InstanceId, c.HardwareIds);
+                    bool mainConnected = false;
+                    if (c.ContainerId != Guid.Empty && containerConn.TryGetValue(c.ContainerId, out mainConnected))
                     {
-                        SP_DEVINFO_DATA devInfo = new SP_DEVINFO_DATA();
-                        devInfo.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
-                        DEVPROPKEY batKey = new DEVPROPKEY { fmtid = new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5"), pid = 2 };
-                        DEVPROPKEY isConnKey = new DEVPROPKEY { fmtid = new Guid("83DA6326-97A6-4088-9453-A1923F573B29"), pid = 15 };
-                        DEVPROPKEY containerKey = new DEVPROPKEY { fmtid = new Guid("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C"), pid = 2 };
-                        DEVPROPKEY hwIdsKey = new DEVPROPKEY { fmtid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0"), pid = 3 };
-                        DEVPROPKEY codKey = new DEVPROPKEY { fmtid = new Guid("2BD67D8B-8BEB-48D5-87E0-6CDA3428040A"), pid = 10 };
-
-                        Dictionary<string, PnpBatteryCandidate> byContainer = new Dictionary<string, PnpBatteryCandidate>(StringComparer.OrdinalIgnoreCase);
-                        Dictionary<Guid, bool> containerConn = new Dictionary<Guid, bool>();
-                        Dictionary<Guid, string> containerBaseNames = new Dictionary<Guid, string>();
-                        Dictionary<Guid, uint> containerCod = new Dictionary<Guid, uint>();
-
-                        byte[] propBuf = new byte[1024];
-                        StringBuilder sbInst = new StringBuilder(512);
-                        StringBuilder sbName = new StringBuilder(256);
-                        StringBuilder sbClass = new StringBuilder(128);
-                        StringBuilder sbEnum = new StringBuilder(128);
-
-                        uint idx = 0;
-                        while (SetupDiEnumDeviceInfo(hPnp, idx, ref devInfo))
+                        if (!mainConnected) continue;
+                    }
+                    else
+                    {
+                        if (!c.IsConnected) continue;
+                        if (isBt)
                         {
-                            idx++;
-                            uint propType, reqSize;
-
-                            sbInst.Clear();
-                            int instReq;
-                            SetupDiGetDeviceInstanceIdW(hPnp, ref devInfo, sbInst, sbInst.Capacity, out instReq);
-                            string instId = sbInst.ToString().Trim();
-
-                            Guid containerId = Guid.Empty;
-                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref containerKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 16)
-                            {
-                                byte[] gBytes = new byte[16];
-                                Array.Copy(propBuf, 0, gBytes, 0, 16);
-                                containerId = new Guid(gBytes);
-                            }
-
-                            sbName.Clear();
-                            uint regType, regReq;
-                            if (!SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x0C, out regType, sbName, (uint)sbName.Capacity, out regReq) || sbName.Length == 0)
-                            {
-                                sbName.Clear();
-                                SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x00, out regType, sbName, (uint)sbName.Capacity, out regReq);
-                            }
-                            string devName = sbName.ToString().Trim();
-
-                            bool hasConnProp = false;
-                            bool connVal = true; // default true if property missing, matching generic.cpp
-                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref isConnKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1)
-                            {
-                                hasConnProp = true;
-                                connVal = (propBuf[0] != 0);
-                            }
-
-                            if (containerId != Guid.Empty &&
-                                (instId.StartsWith(@"BTHENUM\DEV_", StringComparison.OrdinalIgnoreCase) ||
-                                 instId.StartsWith(@"BTHLE\DEV_", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                if (!string.IsNullOrEmpty(devName) && !IsGenericBluetoothNodeName(devName) && !containerBaseNames.ContainsKey(containerId))
-                                {
-                                    string baseClean = StripAudioProfileSuffixes(devName);
-                                    if (!string.IsNullOrEmpty(baseClean)) containerBaseNames[containerId] = baseClean;
-                                }
-                                if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref codKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 4)
-                                {
-                                    containerCod[containerId] = BitConverter.ToUInt32(propBuf, 0);
-                                }
-                                if (hasConnProp)
-                                {
-                                    bool prevC = false;
-                                    containerConn.TryGetValue(containerId, out prevC);
-                                    containerConn[containerId] = prevC || connVal;
-                                }
-                            }
-
-                            if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref batKey, out propType, propBuf, 16, out reqSize, 0) && reqSize >= 1 && (propType == 3 || propType == 7))
-                            {
-                                int pct = (propType == 7 && reqSize >= 4) ? (int)BitConverter.ToUInt32(propBuf, 0) : (int)propBuf[0];
-                                if (pct >= 1 && pct <= 100)
-                                {
-                                    uint cmStatus = 0, cmProblem = 0;
-                                    bool cmOk = false;
-                                    try { cmOk = (CM_Get_DevNode_Status(out cmStatus, out cmProblem, devInfo.DevInst, 0) == 0); } catch { }
-                                    if (cmOk && (cmStatus & 0x00000400u) != 0) continue; // DN_HAS_PROBLEM
-
-                                    sbClass.Clear();
-                                    SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x07, out regType, sbClass, (uint)sbClass.Capacity, out regReq);
-                                    sbEnum.Clear();
-                                    SetupDiGetDeviceRegistryProperty(hPnp, ref devInfo, 0x16, out regType, sbEnum, (uint)sbEnum.Capacity, out regReq);
-
-                                    string hwIds = "";
-                                    if (SetupDiGetDevicePropertyW(hPnp, ref devInfo, ref hwIdsKey, out propType, propBuf, (uint)propBuf.Length, out reqSize, 0) && reqSize > 0)
-                                    {
-                                        int byteLen = (int)Math.Min(reqSize, (uint)propBuf.Length);
-                                        hwIds = Encoding.Unicode.GetString(propBuf, 0, byteLen).Replace('\0', ' ').Trim();
-                                    }
-
-                                    string cKey = (containerId != Guid.Empty) ? containerId.ToString("N") : instId;
-                                    PnpBatteryCandidate prev;
-                                    if (byContainer.TryGetValue(cKey, out prev) && prev.IsConnected && !connVal) continue;
-
-                                    byContainer[cKey] = new PnpBatteryCandidate
-                                    {
-                                        RawName = devName,
-                                        DevClass = sbClass.ToString().Trim(),
-                                        InstanceId = instId,
-                                        Enumerator = sbEnum.ToString().Trim(),
-                                        HardwareIds = hwIds,
-                                        ContainerId = containerId,
-                                        Pct = pct,
-                                        IsConnected = connVal
-                                    };
-                                }
-                            }
-                        }
-
-                        foreach (PnpBatteryCandidate c in byContainer.Values)
-                        {
-                            if (c.ContainerId != Guid.Empty && claimedContainers.Contains(c.ContainerId)) continue;
-
-                            bool isBt = IsBluetoothTransport(c.Enumerator, c.InstanceId, c.HardwareIds);
-                            bool mainConnected = false;
-                            if (c.ContainerId != Guid.Empty && containerConn.TryGetValue(c.ContainerId, out mainConnected))
-                            {
-                                if (!mainConnected) continue;
-                            }
-                            else
-                            {
-                                if (!c.IsConnected) continue;
-                                if (isBt)
-                                {
-                                    string mac = ExtractBtMacFromInstanceId(c.InstanceId);
-                                    bool macConn;
-                                    if (!string.IsNullOrEmpty(mac) && btConnByMac.TryGetValue(mac, out macConn) && !macConn) continue;
-                                }
-                            }
-
-                            string baseName = (c.ContainerId != Guid.Empty && containerBaseNames.ContainsKey(c.ContainerId))
-                                ? containerBaseNames[c.ContainerId]
-                                : "";
-                            string cleanName = CleanWirelessDeviceName(c.RawName, baseName);
-                            if (string.IsNullOrEmpty(cleanName) || addedNames.Contains(cleanName)) continue;
-
-                            string icon, typeLabel;
-                            uint cod;
-                            if (c.ContainerId != Guid.Empty && containerCod.TryGetValue(c.ContainerId, out cod) &&
-                                KindFromClassOfDevice(cod, isEn, out icon, out typeLabel))
-                            {
-                            }
-                            else
-                            {
-                                ClassifyDeviceTypeAndIcon(cleanName, c.DevClass, isEn, out icon, out typeLabel);
-                            }
-
-                            string protoSuffix = "";
-                            if (isBt && !c.InstanceId.StartsWith(@"HID\VID_", StringComparison.OrdinalIgnoreCase) && !c.InstanceId.StartsWith(@"USB\VID_", StringComparison.OrdinalIgnoreCase))
-                            {
-                                protoSuffix = " • Bluetooth";
-                            }
-                            else if (c.Enumerator.Equals("HID", StringComparison.OrdinalIgnoreCase) ||
-                                     c.Enumerator.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
-                                     c.InstanceId.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase) ||
-                                     c.InstanceId.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase))
-                            {
-                                protoSuffix = " • 2.4GHz";
-                            }
-
-                            bool btCharging = false;
-                            if (icon == "🎮")
-                            {
-                                int dummyPct;
-                                bool wgiChg;
-                                if (TryReadWgiGamepadBattery(0, out dummyPct, out wgiChg) && wgiChg)
-                                    btCharging = true;
-                            }
-
-                            string idKey = "PNP_" + (c.ContainerId != Guid.Empty ? c.ContainerId.ToString("N") : cleanName.ToLowerInvariant());
-                            results.Add(new WirelessDeviceReading
-                            {
-                                IdKey = idKey,
-                                Icon = icon,
-                                Name = cleanName,
-                                Detail = btCharging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + protoSuffix),
-                                PctText = isEn ? (c.Pct + "%") : ("%" + c.Pct),
-                                BarPct = c.Pct,
-                                HasBatteryPct = true,
-                                IsCharging = btCharging
-                            });
-                            addedNames.Add(cleanName);
-                            if (c.ContainerId != Guid.Empty) claimedContainers.Add(c.ContainerId);
+                            string mac = ExtractBtMacFromInstanceId(c.InstanceId);
+                            bool macConn;
+                            if (!string.IsNullOrEmpty(mac) && btConnByMac.TryGetValue(mac, out macConn) && !macConn) continue;
                         }
                     }
-                    finally { SetupDiDestroyDeviceInfoList(hPnp); }
+
+                    string baseName = (c.ContainerId != Guid.Empty && containerBaseNames.ContainsKey(c.ContainerId))
+                        ? containerBaseNames[c.ContainerId]
+                        : "";
+                    string cleanName = CleanWirelessDeviceName(c.RawName, baseName);
+                    if (string.IsNullOrEmpty(cleanName)) continue;
+
+                    string icon, typeLabel, catHint = "";
+                    uint cod;
+                    string catStr;
+                    if (c.ContainerId != Guid.Empty && containerCod.TryGetValue(c.ContainerId, out cod) &&
+                        KindFromClassOfDevice(cod, isEn, out icon, out typeLabel))
+                    {
+                    }
+                    else if (c.ContainerId != Guid.Empty && containerCat.TryGetValue(c.ContainerId, out catStr) &&
+                             KindFromDeviceCategory(catStr, isEn, out icon, out typeLabel, out catHint))
+                    {
+                    }
+                    else
+                    {
+                        ClassifyDeviceTypeAndIcon(cleanName, c.DevClass, isEn, out icon, out typeLabel);
+                    }
+
+                    string kindHint = InferTaskbarKind(cleanName, icon, catHint);
+                    string idKey = "PNP_" + (c.ContainerId != Guid.Empty ? c.ContainerId.ToString("N") : cleanName.ToLowerInvariant());
+                    bool allowDuplicateBtName = (c.ContainerId != Guid.Empty && icon == "🎮");
+                    if (!allowDuplicateBtName && addedNames.Contains(cleanName)) continue;
+
+                    string via = "2.4 GHz";
+                    string protoSuffix = "";
+                    if (isBt && !c.InstanceId.StartsWith(@"HID\VID_", StringComparison.OrdinalIgnoreCase) && !c.InstanceId.StartsWith(@"USB\VID_", StringComparison.OrdinalIgnoreCase))
+                    {
+                        protoSuffix = " • Bluetooth";
+                        via = "Bluetooth";
+                    }
+                    else if (c.Enumerator.Equals("HID", StringComparison.OrdinalIgnoreCase) ||
+                             c.Enumerator.Equals("USB", StringComparison.OrdinalIgnoreCase) ||
+                             c.InstanceId.StartsWith(@"HID\", StringComparison.OrdinalIgnoreCase) ||
+                             c.InstanceId.StartsWith(@"USB\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        protoSuffix = " • 2.4GHz";
+                        via = "2.4 GHz";
+                    }
+
+                    bool btCharging = false;
+                    if (icon == "🎮")
+                    {
+                        int dummyPct;
+                        bool wgiChg;
+                        if (TryReadWgiGamepadBattery(0, out dummyPct, out wgiChg) && wgiChg)
+                            btCharging = true;
+                    }
+
+                    results.Add(new WirelessDeviceReading
+                    {
+                        IdKey = idKey,
+                        Icon = icon,
+                        Name = cleanName,
+                        Detail = btCharging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + protoSuffix),
+                        PctText = isEn ? (c.Pct + "%") : ("%" + c.Pct),
+                        BarPct = c.Pct,
+                        HasBatteryPct = true,
+                        IsCharging = btCharging,
+                        IsFull = (btCharging && c.Pct >= 100),
+                        Via = via,
+                        KindHint = kindHint
+                    });
+                    addedNames.Add(cleanName);
+                    if (c.ContainerId != Guid.Empty) claimedContainers.Add(c.ContainerId);
                 }
             }
             catch { }
@@ -3119,7 +4521,7 @@ namespace OpenWidget
                     uint k = vpKey(c.Vid, c.Pid);
                     if (claimedVidPids.Contains(k) || digitizers.Contains(k)) continue;
                     if (c.ContainerId != Guid.Empty && claimedContainers.Contains(c.ContainerId)) continue;
-                    if (c.UsagePage == 0x84) continue; // Skip UPS power supplies (0x85 Battery System allowed)
+                    if (c.UsagePage == 0x84) continue;
                     if (c.NumFeatureValueCaps == 0 && c.NumInputValueCaps == 0) continue;
 
                     IntPtr h = CreateFile(c.Path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
@@ -3132,7 +4534,7 @@ namespace OpenWidget
                         {
                             int pct = -1;
                             bool charging = false;
-                            int[] reportTypes = { 2, 0 }; // HidP_Feature = 2, HidP_Input = 0
+                            int[] reportTypes = { 2, 0 };
                             foreach (int rType in reportTypes)
                             {
                                 ushort nCaps = (rType == 2) ? c.NumFeatureValueCaps : c.NumInputValueCaps;
@@ -3222,6 +4624,7 @@ namespace OpenWidget
                                 if (pct >= 0) break;
                             }
 
+                            // Reject false 0% when not charging (battery_sanity::GenericLevel)
                             if (pct > 0 && pct <= 100)
                             {
                                 claimDev(c.Vid, c.Pid, c.ContainerId);
@@ -3237,16 +4640,19 @@ namespace OpenWidget
                                                     lp.IndexOf("{00001124-", StringComparison.Ordinal) >= 0 ||
                                                     lp.IndexOf("bthenum", StringComparison.Ordinal) >= 0 ||
                                                     lp.IndexOf("bthle", StringComparison.Ordinal) >= 0)
-                                        ? "Bluetooth" : "2.4GHz";
+                                        ? "Bluetooth" : "2.4 GHz";
                                     results.Add(new WirelessDeviceReading
                                     {
                                         IdKey = string.Format("HID_{0:X4}_{1:X4}", c.Vid, c.Pid),
                                         Icon = icon,
                                         Name = cleanName,
-                                        Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto),
+                                        Detail = charging ? (typeLabel + " • " + (isEn ? "⚡ Charging" : "⚡ Şarjda")) : (typeLabel + " • " + proto.Replace(" ", "")),
                                         PctText = isEn ? (pct + "%") : ("%" + pct),
                                         BarPct = pct,
-                                        IsCharging = charging
+                                        IsCharging = charging,
+                                        IsFull = (charging && pct >= 100),
+                                        Via = proto,
+                                        KindHint = InferTaskbarKind(cleanName, icon, "")
                                     });
                                     addedNames.Add(cleanName);
                                 }
@@ -3259,118 +4665,143 @@ namespace OpenWidget
             }
             catch { }
 
-            // 4. Scan XInput & DirectInput Wireless Controllers (Gamepads)
-            bool hasControllerAlready = false;
-            foreach (WirelessDeviceReading r in results)
+            // 4. Multi-Gamepad XInput + DirectInput Fallback (with XInputGetCapabilitiesEx VID/PID dedup)
+            bool hasUnclaimedGamepadAlready = false;
+            for (int ri = 0; ri < results.Count; ri++)
             {
-                if (r.Icon == "🎮") { hasControllerAlready = true; break; }
+                if (results[ri].Icon == "🎮" && results[ri].IdKey.StartsWith("PNP_", StringComparison.Ordinal)) { hasUnclaimedGamepadAlready = true; break; }
             }
-
-            if (!hasControllerAlready)
+            if (!hasUnclaimedGamepadAlready)
             {
-                bool padConnected = false;
-                bool padHasBatteryPct = false;
-                bool padCharging = false;
-                string padDetail = "";
-                string padPctText = "";
-                int padBarPct = 0;
-
+                int foundXInputCount = 0;
                 try
                 {
+                    string padTrans = DetectActiveGamepadTransport(colls);
                     for (uint i = 0; i < 4; i++)
                     {
                         XINPUT_STATE st;
-                        if (XInputGetState(i, out st) == 0)
-                        {
-                            padConnected = true;
-                            XINPUT_BATTERY_INFORMATION bat;
-                            bool gotBat = (XInputGetBatteryInformation(i, 0, out bat) == 0);
-                            byte batType = gotBat ? bat.BatteryType : (byte)0;
-                            string padTrans = DetectActiveGamepadTransport(colls);
+                        if (XInputGetState(i, out st) != 0) continue;
 
-                            int wgiPct;
-                            bool wgiChg;
-                            if (TryReadWgiGamepadBattery(batType, out wgiPct, out wgiChg))
+                        ushort xVid = 0, xPid = 0;
+                        try
+                        {
+                            XINPUT_CAPABILITIES_EX cx;
+                            if (XInputGetCapabilitiesEx(1, i, 0, out cx) == 0 && cx.Vid != 0)
                             {
-                                padHasBatteryPct = true;
-                                padBarPct = wgiPct;
-                                padCharging = wgiChg;
-                                padPctText = isEn ? (wgiPct + "%") : ("%" + wgiPct);
-                                string transText = (padTrans == "Bluetooth") ? "Bluetooth" : (isEn ? "Wireless" : "Kablosuz");
-                                padDetail = wgiChg
-                                    ? (isEn ? "Controller • ⚡ Charging" : "Kumanda • ⚡ Şarjda")
-                                    : ((isEn ? "Controller • " : "Kumanda • ") + transText);
+                                xVid = cx.Vid; xPid = cx.Pid;
+                                if (claimedVidPids.Contains(vpKey(xVid, xPid))) continue;
                             }
-                            else if (gotBat && (batType == 2 || batType == 3))
+                        }
+                        catch { }
+
+                        XINPUT_BATTERY_INFORMATION bat;
+                        bool gotBat = (XInputGetBatteryInformation(i, 0, out bat) == 0);
+                        byte batType = gotBat ? bat.BatteryType : (byte)0;
+
+                        bool padHasBatteryPct = false, padCharging = false;
+                        string padDetail, padPctText;
+                        int padBarPct = 0;
+
+                        int wgiPct;
+                        bool wgiChg;
+                        if (i == 0 && TryReadWgiGamepadBattery(batType, out wgiPct, out wgiChg))
+                        {
+                            padHasBatteryPct = true;
+                            padBarPct = wgiPct;
+                            padCharging = wgiChg;
+                            padPctText = isEn ? (wgiPct + "%") : ("%" + wgiPct);
+                            string transText = (padTrans == "Bluetooth") ? "Bluetooth" : (isEn ? "Wireless" : "Kablosuz");
+                            padDetail = wgiChg
+                                ? (isEn ? "Controller • ⚡ Charging" : "Kumanda • ⚡ Şarjda")
+                                : ((isEn ? "Controller • " : "Kumanda • ") + transText);
+                        }
+                        else if (gotBat && (batType == 2 || batType == 3))
+                        {
+                            padHasBatteryPct = true;
+                            padCharging = false;
+                            if (bat.BatteryLevel == 3) { padBarPct = 100; padPctText = isEn ? "100%" : "%100"; padDetail = isEn ? "Controller • Full" : "Kumanda • Tam Dolu"; }
+                            else if (bat.BatteryLevel == 2) { padBarPct = 65; padPctText = isEn ? "65%" : "%65"; padDetail = isEn ? "Controller • Good" : "Kumanda • İyi Seviye"; }
+                            else if (bat.BatteryLevel == 1) { padBarPct = 30; padPctText = isEn ? "30%" : "%30"; padDetail = isEn ? "Controller • Low" : "Kumanda • Düşük Pil"; }
+                            else { padBarPct = 10; padPctText = isEn ? "10%" : "%10"; padDetail = isEn ? "Controller • Critical" : "Kumanda • Çok Düşük!"; }
+                        }
+                        else
+                        {
+                            padHasBatteryPct = false;
+                            padBarPct = 0;
+                            padCharging = false;
+                            padPctText = isEn ? "Active" : "Açık";
+                            if (padTrans == "Bluetooth") padDetail = isEn ? "Controller • Bluetooth" : "Kumanda • Bluetooth";
+                            else if (padTrans == "2.4GHz") padDetail = isEn ? "Controller • 2.4GHz" : "Kumanda • 2.4GHz";
+                            else padDetail = (batType == 1) ? (isEn ? "Controller • USB / 2.4GHz" : "Kumanda • USB / 2.4GHz") : (isEn ? "Controller • Connected" : "Kumanda • Bağlı");
+                        }
+
+                        if (!padHasBatteryPct || padBarPct > 0)
+                        {
+                            string gpName = (i == 0 && foundXInputCount == 0)
+                                ? (isEn ? "Wireless Controller" : "Kablosuz Kumanda")
+                                : ((isEn ? "Wireless Controller " : "Kablosuz Kumanda ") + (i + 1));
+                            results.Add(new WirelessDeviceReading
                             {
-                                padHasBatteryPct = true;
-                                padCharging = false;
-                                if (bat.BatteryLevel == 3) { padBarPct = 100; padPctText = isEn ? "100%" : "%100"; padDetail = isEn ? "Controller • Full" : "Kumanda • Tam Dolu"; }
-                                else if (bat.BatteryLevel == 2) { padBarPct = 65; padPctText = isEn ? "65%" : "%65"; padDetail = isEn ? "Controller • Good" : "Kumanda • İyi Seviye"; }
-                                else if (bat.BatteryLevel == 1) { padBarPct = 30; padPctText = isEn ? "30%" : "%30"; padDetail = isEn ? "Controller • Low" : "Kumanda • Düşük Pil"; }
-                                else { padBarPct = 10; padPctText = isEn ? "10%" : "%10"; padDetail = isEn ? "Controller • Critical" : "Kumanda • Çok Düşük!"; }
-                            }
-                            else
-                            {
-                                // XInput BATTERY_TYPE_WIRED (1) or DISCONNECTED (0): 2.4GHz dongles & 3rd-party BT 045E:02FD clones do not report battery %
-                                padHasBatteryPct = false;
-                                padBarPct = 0;
-                                padCharging = false;
-                                padPctText = isEn ? "Active" : "Açık";
-                                if (padTrans == "Bluetooth")
-                                    padDetail = isEn ? "Controller • Bluetooth" : "Kumanda • Bluetooth";
-                                else if (padTrans == "2.4GHz")
-                                    padDetail = isEn ? "Controller • 2.4GHz" : "Kumanda • 2.4GHz";
-                                else
-                                    padDetail = (batType == 1)
-                                        ? (isEn ? "Controller • USB / 2.4GHz" : "Kumanda • USB / 2.4GHz")
-                                        : (isEn ? "Controller • Connected" : "Kumanda • Bağlı");
-                            }
-                            break;
+                                IdKey = "GAMEPAD_" + i,
+                                Icon = "🎮",
+                                Name = gpName,
+                                Detail = padDetail,
+                                PctText = padPctText,
+                                BarPct = padHasBatteryPct ? padBarPct : 0,
+                                HasBatteryPct = padHasBatteryPct,
+                                IsCharging = padCharging,
+                                IsFull = (padCharging && padBarPct >= 100),
+                                Via = string.IsNullOrEmpty(padTrans) ? "2.4 GHz" : padTrans,
+                                KindHint = "Gamepad"
+                            });
+                            foundXInputCount++;
                         }
                     }
                 }
                 catch { }
 
-                if (!padConnected)
+                if (foundXInputCount == 0)
                 {
-                    try
+                    bool alreadyHasAnyPad = false;
+                    for (int ri = 0; ri < results.Count; ri++) if (results[ri].Icon == "🎮") { alreadyHasAnyPad = true; break; }
+                    if (!alreadyHasAnyPad)
                     {
-                        int numDevs = Math.Min(16, joyGetNumDevs());
-                        for (int i = 0; i < numDevs; i++)
+                        try
                         {
-                            JOYINFOEX ji = new JOYINFOEX();
-                            ji.dwSize = Marshal.SizeOf(typeof(JOYINFOEX));
-                            ji.dwFlags = 0xFF;
-                            if (joyGetPosEx(i, ref ji) == 0)
+                            int numDevs = Math.Min(16, joyGetNumDevs());
+                            for (int i = 0; i < numDevs; i++)
                             {
-                                padConnected = true;
-                                padHasBatteryPct = false;
-                                padBarPct = 0;
-                                padCharging = false;
-                                padPctText = isEn ? "Active" : "Açık";
-                                padDetail = isEn ? "Controller • Wireless" : "Kumanda • Kablosuz";
-                                break;
+                                JOYINFOEX ji = new JOYINFOEX();
+                                ji.dwSize = Marshal.SizeOf(typeof(JOYINFOEX));
+                                ji.dwFlags = 0xFF;
+                                if (joyGetPosEx(i, ref ji) == 0)
+                                {
+                                    results.Add(new WirelessDeviceReading
+                                    {
+                                        IdKey = "GAMEPAD_0",
+                                        Icon = "🎮",
+                                        Name = isEn ? "Wireless Controller" : "Kablosuz Kumanda",
+                                        Detail = isEn ? "Controller • Wireless" : "Kumanda • Kablosuz",
+                                        PctText = isEn ? "Active" : "Açık",
+                                        BarPct = 0,
+                                        HasBatteryPct = false,
+                                        IsCharging = false,
+                                        Via = "2.4 GHz",
+                                        KindHint = "Gamepad"
+                                    });
+                                    break;
+                                }
                             }
                         }
+                        catch { }
                     }
-                    catch { }
                 }
+            }
 
-                if (padConnected && (!padHasBatteryPct || padBarPct > 0))
-                {
-                    results.Add(new WirelessDeviceReading
-                    {
-                        IdKey = "GAMEPAD_0",
-                        Icon = "🎮",
-                        Name = isEn ? "Wireless Controller" : "Kablosuz Kumanda",
-                        Detail = padDetail,
-                        PctText = padPctText,
-                        BarPct = padHasBatteryPct ? padBarPct : 0,
-                        HasBatteryPct = padHasBatteryPct,
-                        IsCharging = padCharging
-                    });
-                }
+            // 5. Optional Microsoft Phone Link battery (read-only StartMenuCompanion.json)
+            if (includePhoneLink)
+            {
+                try { PollPhoneLink(isEn, addedNames, results); } catch { }
             }
 
             return results;
@@ -3535,7 +4966,7 @@ namespace OpenWidget
 
     internal static class AppUpdater
     {
-        public const string CurrentVersion = "3.2.2";
+        public const string CurrentVersion = "3.3";
         public const string RepoOwner = "safeapricot";
         public const string RepoName = "openwidget-windows";
         public const string LatestRedirectUrl = "https://github.com/safeapricot/openwidget-windows/releases/latest";
@@ -6214,6 +7645,49 @@ namespace OpenWidget
         private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
         [DllImport("user32.dll")]
         private static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern uint RegisterWindowMessage(string lpString);
+        [DllImport("user32.dll")]
+        private static extern uint GetDpiForWindow(IntPtr hwnd);
+        [DllImport("shell32.dll")]
+        private static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr RegisterDeviceNotification(IntPtr hRecipient, IntPtr notificationFilter, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterDeviceNotification(IntPtr handle);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid powerSettingGuid, int flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct APPBARDATA
+        {
+            public uint cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public MonitorDdcNative.RECT rc;
+            public IntPtr lParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DEV_BROADCAST_DEVICEINTERFACE
+        {
+            public int dbcc_size;
+            public int dbcc_devicetype;
+            public int dbcc_reserved;
+            public Guid dbcc_classguid;
+            public short dbcc_name;
+        }
+
+        private const uint ABM_GETSTATE = 4;
+        private const uint ABS_AUTOHIDE = 1;
+        private const int WM_DEVICECHANGE = 0x0219;
+        private const int WM_POWERBROADCAST = 0x0218;
+        private const int WM_SETTINGCHANGE = 0x001A;
+        private const int PBT_APMRESUMEAUTOMATIC = 0x0012;
+        private const int PBT_POWERSETTINGCHANGE = 0x8013;
 
         private const uint GA_ROOT = 2;
         private const uint MONITOR_DEFAULTTONEAREST = 2;
@@ -6642,17 +8116,97 @@ namespace OpenWidget
 
         // Taskbar Wireless Devices Battery Overlay (Default Off for Public)
         private bool showTaskbarDevices = false;
+        private bool taskbarBatteryColors = true; // true = green charging / red low (NO orange); false = neutral contrast only
+        private string taskbarBatteryStyle = "Standard"; // Standard | Compact | Ring
+        private string secondaryTaskbarBatteryStyle = "Standard"; // Standard | Compact | Ring
+        private bool showTaskbarOnSecondary = true;
+        private int taskbarOffsetX = 0;
+        private int secondaryTaskbarOffsetX = 0;
+        private int lowBatteryThreshold = 10; // 0 (off) | 10 | 15 | 20 | 30
+        private bool notifyBatteryFull = true;
+        private bool showPhoneLinkBattery = true;
+        private bool showUnknownBatteryDevices = false;
+        private bool showUnknownBatteryDot = true;
+        private readonly HashSet<string> hiddenTaskbarDeviceKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> renamedWirelessDevices = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> taskbarDeviceOrder = new List<string>();
         private Window taskbarDevicesWindow;
         private IntPtr cachedTaskbarOverlayHwnd = IntPtr.Zero;
         private StackPanel taskbarDevicesPanel;
+        private Window secondaryTaskbarDevicesWindow;
+        private IntPtr cachedSecondaryTaskbarOverlayHwnd = IntPtr.Zero;
+        private StackPanel secondaryTaskbarDevicesPanel;
+        private double cachedTaskbarDesiredDipW = 80.0;
+        private double cachedSecondaryTaskbarDesiredDipW = 80.0;
+        private bool isDraggingTaskbarPill = false;
+        private bool taskbarPillDragMoved = false;
+        private Border draggingTaskbarPill = null;
+        private StackPanel draggingTaskbarPanel = null;
+        private double taskbarDragStartPanelX = 0;
+        private int taskbarDragOrigIdx = -1;
+        private int taskbarDragTargetIdx = -1;
+        private double[] taskbarDragSlotLefts = null;
+        private double[] taskbarDragSlotWidths = null;
+        private bool cachedTaskbarThemeLight = false;
         private System.Windows.Forms.ToolStripMenuItem trayTaskbarDevicesItem;
         private string lastTaskbarDevicesSignature = "";
         private int lastTaskbarOverlayX = int.MinValue;
         private int lastTaskbarOverlayY = int.MinValue;
         private int lastTaskbarOverlayW = int.MinValue;
         private bool taskbarOverlayHiddenByFullscreen = false;
-        private struct TaskbarDeviceItem { public string Kind; public string Name; public int Pct; public string Detail; public bool IsCharging; }
+        private int lastSecondaryTaskbarOverlayX = int.MinValue;
+        private int lastSecondaryTaskbarOverlayY = int.MinValue;
+        private int lastSecondaryTaskbarOverlayW = int.MinValue;
+        private bool secondaryTaskbarOverlayHiddenByFullscreen = false;
+        private IntPtr hidDeviceNotifyHandle = IntPtr.Zero;
+        private IntPtr consoleDisplayPowerNotifyHandle = IntPtr.Zero;
+        private uint wmTaskbarCreated = 0;
+        private DispatcherTimer wirelessBurstTimer;
+        private int wirelessBurstStep = 0;
+        private int wirelessBurstPrevCount = -1;
+        private Window taskbarFlyoutWindow;
+        private Window taskbarContextMenuWindow;
+        private DispatcherTimer taskbarFlyoutOpenTimer;
+        private DispatcherTimer taskbarFlyoutCloseTimer;
+        private string pendingFlyoutDeviceKey = "";
+        private string activeFlyoutDeviceKey = "";
+        private ulong lastHoverRefreshTick = 0;
+        private struct BatterySample { public ulong Tick; public int Pct; public bool IsCharging; }
+        private sealed class WirelessDeviceHistoryState
+        {
+            public WirelessDeviceReading LastReading;
+            public int MissCount;
+            public ulong LastConfirmedTick;
+            public int LastNonChargingPct;
+            public ulong LastNonChargingTick;
+            public bool LastKnownChargingForFullAlert;
+            public int LastKnownPctForFullAlert;
+            public int LastNotifiedTier;
+            public readonly List<BatterySample> Samples = new List<BatterySample>(18);
+        }
+        private readonly Dictionary<string, WirelessDeviceHistoryState> wirelessHistoryByKey = new Dictionary<string, WirelessDeviceHistoryState>(StringComparer.OrdinalIgnoreCase);
+        private sealed class TaskbarDeviceItem
+        {
+            public string IdKey;
+            public string Kind;
+            public string Name;
+            public string RawName;
+            public int Pct;
+            public bool HasBatteryPct = true;
+            public string Detail;
+            public bool IsCharging;
+            public bool IsAsleep;
+            public bool IsFull;
+            public string Via;
+            public int LeftPct = -1;
+            public int RightPct = -1;
+            public int CasePct = -1;
+            public string MicroTag = "";
+            public string FreshnessText = "";
+            public string EstimateText = "";
+        }
         private readonly List<TaskbarDeviceItem> latestTaskbarDevices = new List<TaskbarDeviceItem>();
+        private Action refreshWirelessSettingsUiAction;
 
         // Custom Timer Mode Colors & Settings / Detailed View / Journal Windows
         private string timerStudyColorHex = "#2EA043";
@@ -7004,6 +8558,7 @@ namespace OpenWidget
             try
             {
                 string[] settingsLines = ReadAllLinesCrashSafe(settingsFilePath, Encoding.UTF8);
+                bool secondaryStyleLoaded = false;
                 if (settingsLines != null)
                 {
                     foreach (string line in settingsLines)
@@ -7176,6 +8731,101 @@ namespace OpenWidget
                             {
                                 showTaskbarDevices = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
                             }
+                            else if (k == "TaskbarBatteryColors")
+                            {
+                                taskbarBatteryColors = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "TaskbarBatteryStyle")
+                            {
+                                string st = v.Trim();
+                                if (st == "Compact" || st == "Ring" || st == "Standard") taskbarBatteryStyle = st;
+                            }
+                            else if (k == "SecondaryTaskbarBatteryStyle")
+                            {
+                                string st2 = v.Trim();
+                                if (st2 == "Compact" || st2 == "Ring" || st2 == "Standard")
+                                {
+                                    secondaryTaskbarBatteryStyle = st2;
+                                    secondaryStyleLoaded = true;
+                                }
+                            }
+                            else if (k == "ShowTaskbarOnSecondary")
+                            {
+                                showTaskbarOnSecondary = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "TaskbarOffsetX")
+                            {
+                                int ox;
+                                if (int.TryParse(v, out ox)) taskbarOffsetX = Math.Max(-800, Math.Min(400, ox));
+                            }
+                            else if (k == "SecondaryTaskbarOffsetX")
+                            {
+                                int sox;
+                                if (int.TryParse(v, out sox)) secondaryTaskbarOffsetX = Math.Max(-800, Math.Min(400, sox));
+                            }
+                            else if (k == "LowBatteryThreshold")
+                            {
+                                int lt;
+                                if (int.TryParse(v, out lt))
+                                {
+                                    if (lt == 0 || lt == 10 || lt == 15 || lt == 20 || lt == 30) lowBatteryThreshold = lt;
+                                }
+                            }
+                            else if (k == "NotifyBatteryFull")
+                            {
+                                notifyBatteryFull = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "ShowPhoneLinkBattery")
+                            {
+                                showPhoneLinkBattery = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "ShowUnknownBatteryDevices")
+                            {
+                                showUnknownBatteryDevices = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "ShowUnknownBatteryDot")
+                            {
+                                showUnknownBatteryDot = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
+                            }
+                            else if (k == "HiddenTaskbarDevices" && !string.IsNullOrWhiteSpace(v))
+                            {
+                                hiddenTaskbarDeviceKeys.Clear();
+                                foreach (string tok in v.Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    try { hiddenTaskbarDeviceKeys.Add(Uri.UnescapeDataString(tok)); } catch { }
+                                }
+                            }
+                            else if (k == "RenamedWirelessDevices" && !string.IsNullOrWhiteSpace(v))
+                            {
+                                renamedWirelessDevices.Clear();
+                                foreach (string pair in v.Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    int cIdx = pair.IndexOf(':');
+                                    if (cIdx > 0 && cIdx < pair.Length - 1)
+                                    {
+                                        try
+                                        {
+                                            string dk = Uri.UnescapeDataString(pair.Substring(0, cIdx));
+                                            string dn = Uri.UnescapeDataString(pair.Substring(cIdx + 1));
+                                            if (!string.IsNullOrEmpty(dk) && !string.IsNullOrEmpty(dn)) renamedWirelessDevices[dk] = dn;
+                                        }
+                                        catch { }
+                                    }
+                                }
+                            }
+                            else if (k == "TaskbarDeviceOrder" && !string.IsNullOrWhiteSpace(v))
+                            {
+                                taskbarDeviceOrder.Clear();
+                                foreach (string tok in v.Split(new char[] { '|' }, StringSplitOptions.RemoveEmptyEntries))
+                                {
+                                    try
+                                    {
+                                        string dk = Uri.UnescapeDataString(tok);
+                                        if (!string.IsNullOrEmpty(dk) && !taskbarDeviceOrder.Contains(dk)) taskbarDeviceOrder.Add(dk);
+                                    }
+                                    catch { }
+                                }
+                            }
                             else if (k == "NotifyLowBattery")
                             {
                                 notifyLowBattery = (v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase));
@@ -7245,6 +8895,7 @@ namespace OpenWidget
                         }
                     }
                 }
+                if (!secondaryStyleLoaded) secondaryTaskbarBatteryStyle = taskbarBatteryStyle;
             }
             catch { }
             if (IsAutoStartEnabled()) EnsureAutoStart(true);
@@ -7301,6 +8952,35 @@ namespace OpenWidget
                 sb.AppendLine("PomoFocusMin=" + pomoFocusMinutes);
                 sb.AppendLine("PomoBreakMin=" + pomoBreakMinutes);
                 sb.AppendLine("ShowTaskbarDevices=" + (showTaskbarDevices ? "1" : "0"));
+                sb.AppendLine("TaskbarBatteryColors=" + (taskbarBatteryColors ? "1" : "0"));
+                sb.AppendLine("TaskbarBatteryStyle=" + taskbarBatteryStyle);
+                sb.AppendLine("SecondaryTaskbarBatteryStyle=" + secondaryTaskbarBatteryStyle);
+                sb.AppendLine("ShowTaskbarOnSecondary=" + (showTaskbarOnSecondary ? "1" : "0"));
+                sb.AppendLine("TaskbarOffsetX=" + taskbarOffsetX);
+                sb.AppendLine("SecondaryTaskbarOffsetX=" + secondaryTaskbarOffsetX);
+                sb.AppendLine("LowBatteryThreshold=" + lowBatteryThreshold);
+                sb.AppendLine("NotifyBatteryFull=" + (notifyBatteryFull ? "1" : "0"));
+                sb.AppendLine("ShowPhoneLinkBattery=" + (showPhoneLinkBattery ? "1" : "0"));
+                sb.AppendLine("ShowUnknownBatteryDevices=" + (showUnknownBatteryDevices ? "1" : "0"));
+                sb.AppendLine("ShowUnknownBatteryDot=" + (showUnknownBatteryDot ? "1" : "0"));
+                if (hiddenTaskbarDeviceKeys.Count > 0)
+                {
+                    List<string> escHid = new List<string>();
+                    foreach (string hk in hiddenTaskbarDeviceKeys) escHid.Add(Uri.EscapeDataString(hk));
+                    sb.AppendLine("HiddenTaskbarDevices=" + string.Join("|", escHid.ToArray()));
+                }
+                if (renamedWirelessDevices.Count > 0)
+                {
+                    List<string> escRen = new List<string>();
+                    foreach (var rk in renamedWirelessDevices) escRen.Add(Uri.EscapeDataString(rk.Key) + ":" + Uri.EscapeDataString(rk.Value));
+                    sb.AppendLine("RenamedWirelessDevices=" + string.Join(";", escRen.ToArray()));
+                }
+                if (taskbarDeviceOrder.Count > 0)
+                {
+                    List<string> escOrd = new List<string>();
+                    foreach (string ok in taskbarDeviceOrder) escOrd.Add(Uri.EscapeDataString(ok));
+                    sb.AppendLine("TaskbarDeviceOrder=" + string.Join("|", escOrd.ToArray()));
+                }
                 sb.AppendLine("NotifyLowBattery=" + (notifyLowBattery ? "1" : "0"));
                 sb.AppendLine("TimerStudyColor=" + timerStudyColorHex);
                 sb.AppendLine("TimerWorkColor=" + timerWorkColorHex);
@@ -7547,6 +9227,22 @@ namespace OpenWidget
                     ownProcessId = (uint)Process.GetCurrentProcess().Id;
                     fgWinEventDelegate = new WinEventDelegate(OnForegroundWindowChanged);
                     fgWinEventHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, fgWinEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+                    wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
+                    DEV_BROADCAST_DEVICEINTERFACE dbi = new DEV_BROADCAST_DEVICEINTERFACE
+                    {
+                        dbcc_size = Marshal.SizeOf(typeof(DEV_BROADCAST_DEVICEINTERFACE)),
+                        dbcc_devicetype = 5,
+                        dbcc_classguid = new Guid("4D1E55B2-F16F-11CF-88CB-001111000030")
+                    };
+                    IntPtr pDbi = Marshal.AllocHGlobal(dbi.dbcc_size);
+                    try
+                    {
+                        Marshal.StructureToPtr(dbi, pDbi, false);
+                        hidDeviceNotifyHandle = RegisterDeviceNotification(hwnd, pDbi, 0);
+                    }
+                    finally { Marshal.FreeHGlobal(pDbi); }
+                    Guid gDisp = new Guid("6FE69556-704A-47A0-8F24-C28D936FDA47");
+                    consoleDisplayPowerNotifyHandle = RegisterPowerSettingNotification(hwnd, ref gDisp, 0);
                 }
                 catch { }
 
@@ -7660,6 +9356,21 @@ namespace OpenWidget
                         taskbarDevicesWindow.Close();
                         taskbarDevicesWindow = null;
                     }
+                    if (secondaryTaskbarDevicesWindow != null)
+                    {
+                        secondaryTaskbarDevicesWindow.Close();
+                        secondaryTaskbarDevicesWindow = null;
+                    }
+                    if (taskbarFlyoutWindow != null)
+                    {
+                        taskbarFlyoutWindow.Close();
+                        taskbarFlyoutWindow = null;
+                    }
+                    if (taskbarContextMenuWindow != null)
+                    {
+                        taskbarContextMenuWindow.Close();
+                        taskbarContextMenuWindow = null;
+                    }
                     if (timerSettingsWindow != null)
                     {
                         timerSettingsWindow.Close();
@@ -7680,6 +9391,16 @@ namespace OpenWidget
                         fgWinEventHook = IntPtr.Zero;
                     }
                     fgWinEventDelegate = null;
+                    if (hidDeviceNotifyHandle != IntPtr.Zero)
+                    {
+                        UnregisterDeviceNotification(hidDeviceNotifyHandle);
+                        hidDeviceNotifyHandle = IntPtr.Zero;
+                    }
+                    if (consoleDisplayPowerNotifyHandle != IntPtr.Zero)
+                    {
+                        UnregisterPowerSettingNotification(consoleDisplayPowerNotifyHandle);
+                        consoleDisplayPowerNotifyHandle = IntPtr.Zero;
+                    }
                 }
                 catch { }
                 try
@@ -8070,6 +9791,29 @@ namespace OpenWidget
             {
                 CheckClipboardChanges();
             }
+            else if (msg == WM_DEVICECHANGE)
+            {
+                int ev = wParam.ToInt32();
+                if (ev == 0x8000 || ev == 0x8004 || ev == 0x0007)
+                    ScheduleAdaptiveWirelessBurst();
+            }
+            else if (msg == WM_POWERBROADCAST)
+            {
+                int ev = wParam.ToInt32();
+                if (ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_POWERSETTINGCHANGE)
+                    ScheduleAdaptiveWirelessBurst();
+            }
+            else if (msg == WM_SETTINGCHANGE)
+            {
+                cachedTaskbarThemeLight = IsWindowsTaskbarLightTheme();
+                RefreshTaskbarDevicesOverlayUi();
+            }
+            else if (wmTaskbarCreated != 0 && msg == (int)wmTaskbarCreated)
+            {
+                lastTaskbarOverlayX = int.MinValue;
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                UpdateTaskbarDevicesOverlayState();
+            }
             else if (msg == WM_SYSCOMMAND && (wParam.ToInt32() & 0xFFF0) == SC_MINIMIZE)
             {
                 handled = true;
@@ -8418,12 +10162,7 @@ namespace OpenWidget
                     fill.Background = accentBrush;
                 }
 
-                foreach (WirelessRowUi wui in wirelessRowCache.Values)
-                {
-                    Brush sb = GetWirelessStatusBrush(wui.BarPct, wui.IsCharging);
-                    wui.Pct.Foreground = sb;
-                    wui.Fill.Background = sb;
-                }
+                RefreshWirelessRowColors();
 
                 for (int i = 0; i < monitorSliderContainers.Count && i < sliderMonitors.Count; i++)
                 {
@@ -8770,7 +10509,7 @@ namespace OpenWidget
             btnRefreshWireless.Click += (s, e) =>
             {
                 e.Handled = true;
-                Task.Run(() => PollWirelessDevicesAsync());
+                Task.Run(() => PollWirelessDevicesAsync(true));
                 ShowToast(L("Kablosuz cihazlar taranıyor...", "Scanning wireless devices..."));
             };
             Grid.SetColumn(btnRefreshWireless, 1);
@@ -8792,7 +10531,7 @@ namespace OpenWidget
                 {
                     panelWirelessContent.Visibility = Visibility.Visible;
                     wirelessChevron.Text = "⌄";
-                    Task.Run(() => PollWirelessDevicesAsync());
+                    Task.Run(() => PollWirelessDevicesAsync(false));
                 }
             };
             secContainerWireless.Children.Add(wirelessHeaderGrid);
@@ -9026,7 +10765,7 @@ namespace OpenWidget
                 <Slider.Template>
                     <ControlTemplate TargetType='Slider'>
                         <Grid VerticalAlignment='Center' Height='18'>
-                            <Border Height='4' CornerRadius='2' Background='{DynamicResource AppTrackBg}' VerticalAlignment='Center'/>
+                            <Border Height='4' CornerRadius='2' Background='{{DynamicResource AppTrackBg}}' VerticalAlignment='Center'/>
                             <Track x:Name='PART_Track'>
                                 <Track.DecreaseRepeatButton>
                                     <RepeatButton Command='Slider.DecreaseLarge'>
@@ -9050,7 +10789,7 @@ namespace OpenWidget
                                     <Thumb>
                                         <Thumb.Template>
                                             <ControlTemplate TargetType='Thumb'>
-                                                <Border Width='14' Height='14' CornerRadius='7' Background='{0}' BorderBrush='{DynamicResource AppTextPrimary}' BorderThickness='2'/>
+                                                <Border Width='14' Height='14' CornerRadius='7' Background='{0}' BorderBrush='{{DynamicResource AppTextPrimary}}' BorderThickness='2'/>
                                             </ControlTemplate>
                                         </Thumb.Template>
                                     </Thumb>
@@ -9793,10 +11532,12 @@ namespace OpenWidget
                     RebuildTodoWidgetList();
                 }
                 if (refreshTimerDetailedViewAction != null) refreshTimerDetailedViewAction();
+                lastTaskbarDevicesSignature = "";
+                RefreshTaskbarDevicesOverlayUi();
                 Task.Run(() =>
                 {
                     FetchWeatherAsync();
-                    PollWirelessDevicesAsync();
+                    PollWirelessDevicesAsync(true);
                 });
             }
             catch { }
@@ -11264,8 +13005,7 @@ namespace OpenWidget
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
-            Program.BindRes(taskbarDevCard, Border.BackgroundProperty, showTaskbarDevices ? "SetActiveCardBg" : "SetCardBg");
-            Program.BindRes(taskbarDevCard, Border.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetCardBorder");
+            StackPanel tbDevStack = new StackPanel();
             Grid tbDevTop = new Grid();
             tbDevTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             tbDevTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -11280,7 +13020,7 @@ namespace OpenWidget
             }, TextBlock.ForegroundProperty, "AppTextPrimary"));
             tbDevInfo.Children.Add(Program.BindRes(new TextBlock
             {
-                Text = L("Tespit edilen kablosuz kulaklık, fare, klavye ve kumanda şarj yüzdelerini görev çubuğunda gösterir", "Displays active wireless headset, mouse, keyboard & gamepad battery levels on your taskbar"),
+                Text = L("Tespit edilen kablosuz kulaklık, fare, klavye ve kumanda şarj yüzdelerini görev çubuğunun sağında gösterir", "Displays active wireless headset, mouse, keyboard & gamepad battery levels on your taskbar"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
@@ -11288,35 +13028,219 @@ namespace OpenWidget
             Grid.SetColumn(tbDevInfo, 0);
             tbDevTop.Children.Add(tbDevInfo);
 
-            Button btnToggleTbDev = CreateStyledIconButton("Transparent", "Transparent", L("Görev çubuğunda cihaz şarj yüzdelerini aç veya kapat", "Enable or disable taskbar wireless device battery overlay"));
-            Program.BindRes(btnToggleTbDev, Button.BackgroundProperty, showTaskbarDevices ? "SetActiveBtnBg" : "SetBtnBg");
-            Program.BindRes(btnToggleTbDev, Button.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetBtnBorder");
+            Button btnToggleTbDev = CreateStyledIconButton("Transparent", "Transparent", L("Görev çubuğunda kablosuz cihaz şarj yüzdelerini aç veya kapat", "Enable or disable taskbar wireless device battery overlay"));
             btnToggleTbDev.Padding = new Thickness(11, 5, 11, 5);
             btnToggleTbDev.MinWidth = 72;
             btnToggleTbDev.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleTbDev = Program.BindRes(new TextBlock
-            {
-                Text = showTaskbarDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                FontSize = 11,
-                FontWeight = FontWeights.Bold
-            }, TextBlock.ForegroundProperty, showTaskbarDevices ? "AppTextPrimary" : "AppTextDim");
+            TextBlock txtToggleTbDev = new TextBlock { FontSize = 11, FontWeight = FontWeights.Bold };
             btnToggleTbDev.Content = txtToggleTbDev;
-            btnToggleTbDev.Click += (s, e) =>
-            {
-                SetTaskbarDevicesVisible(!showTaskbarDevices);
-                Program.BindRes(taskbarDevCard, Border.BackgroundProperty, showTaskbarDevices ? "SetActiveCardBg" : "SetCardBg");
-                Program.BindRes(taskbarDevCard, Border.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetCardBorder");
-                Program.BindRes(btnToggleTbDev, Button.BackgroundProperty, showTaskbarDevices ? "SetActiveBtnBg" : "SetBtnBg");
-                Program.BindRes(btnToggleTbDev, Button.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetBtnBorder");
-                txtToggleTbDev.Text = showTaskbarDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                Program.BindRes(txtToggleTbDev, TextBlock.ForegroundProperty, showTaskbarDevices ? "AppTextPrimary" : "AppTextDim");
-            };
             Grid.SetColumn(btnToggleTbDev, 1);
             tbDevTop.Children.Add(btnToggleTbDev);
-            taskbarDevCard.Child = tbDevTop;
+            tbDevStack.Children.Add(tbDevTop);
+
+            // Sub-options container inside Taskbar card
+            tbDevStack.Children.Add(Program.BindRes(new Border { Height = 1, Margin = new Thickness(0, 9, 0, 8) }, Border.BackgroundProperty, "AppDividerBg"));
+
+            // Sub-row 1: Battery Colors Toggle (green charging / red low, NO orange)
+            Grid colorOptRow = new Grid { Margin = new Thickness(0, 0, 0, 7) };
+            colorOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            colorOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            StackPanel colorOptInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            colorOptInfo.Children.Add(Program.BindRes(new TextBlock { Text = L("🎨 Renkli Pil Durumu", "🎨 Battery Status Colors"), FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            colorOptInfo.Children.Add(Program.BindRes(new TextBlock { Text = L("Şarjda yeşil, düşükte kırmızı gösterir (kapalıysa sade nötr renk kalır)", "Green when charging, red when low (neutral contrast when off)"), FontSize = 9.8, TextWrapping = TextWrapping.Wrap }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            Grid.SetColumn(colorOptInfo, 0);
+            colorOptRow.Children.Add(colorOptInfo);
+            Button btnToggleBatColors = CreateStyledIconButton("Transparent", "Transparent", L("Pil rengi değişimini aç veya kapat", "Toggle battery status colors"));
+            btnToggleBatColors.Padding = new Thickness(10, 3, 10, 3);
+            TextBlock txtToggleBatColors = new TextBlock { FontSize = 10.5, FontWeight = FontWeights.Bold };
+            btnToggleBatColors.Content = txtToggleBatColors;
+            Grid.SetColumn(btnToggleBatColors, 1);
+            colorOptRow.Children.Add(btnToggleBatColors);
+            tbDevStack.Children.Add(colorOptRow);
+
+            // Sub-row 2: Overlay Style Selectors (Primary & Secondary Monitor: Standard / Compact / Ring)
+            Grid styleOptRow = new Grid { Margin = new Thickness(0, 0, 0, 7) };
+            styleOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            styleOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            styleOptRow.Children.Add(Program.BindRes(new TextBlock { Text = L("📐 Ana Monitör Stili", "📐 Primary Monitor Style"), FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel styleBtnsPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            string[] styleKeys = { "Standard", "Compact", "Ring" };
+            string[] styleLabels = { L("Standart", "Standard"), L("Kompakt", "Compact"), L("Halka", "Ring") };
+            Button[] styleBtns = new Button[3];
+            TextBlock[] styleBtnTexts = new TextBlock[3];
+            for (int si = 0; si < 3; si++)
+            {
+                Button sbBtn = CreateStyledIconButton("Transparent", "Transparent", styleLabels[si]);
+                sbBtn.Padding = new Thickness(8, 3, 8, 3);
+                sbBtn.Margin = new Thickness(si == 0 ? 0 : 4, 0, 0, 0);
+                TextBlock sbt = new TextBlock { Text = styleLabels[si], FontSize = 10, FontWeight = FontWeights.SemiBold };
+                sbBtn.Content = sbt;
+                styleBtns[si] = sbBtn;
+                styleBtnTexts[si] = sbt;
+                styleBtnsPanel.Children.Add(sbBtn);
+            }
+            Grid.SetColumn(styleBtnsPanel, 1);
+            styleOptRow.Children.Add(styleBtnsPanel);
+            tbDevStack.Children.Add(styleOptRow);
+
+            Grid secStyleOptRow = new Grid { Margin = new Thickness(0, 0, 0, 7), Visibility = showTaskbarOnSecondary ? Visibility.Visible : Visibility.Collapsed };
+            secStyleOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            secStyleOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            secStyleOptRow.Children.Add(Program.BindRes(new TextBlock { Text = L("📐 2. Monitör Stili", "📐 2nd Monitor Style"), FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel secStyleBtnsPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            Button[] secStyleBtns = new Button[3];
+            TextBlock[] secStyleBtnTexts = new TextBlock[3];
+            for (int si = 0; si < 3; si++)
+            {
+                Button sbBtn2 = CreateStyledIconButton("Transparent", "Transparent", styleLabels[si]);
+                sbBtn2.Padding = new Thickness(8, 3, 8, 3);
+                sbBtn2.Margin = new Thickness(si == 0 ? 0 : 4, 0, 0, 0);
+                TextBlock sbt2 = new TextBlock { Text = styleLabels[si], FontSize = 10, FontWeight = FontWeights.SemiBold };
+                sbBtn2.Content = sbt2;
+                secStyleBtns[si] = sbBtn2;
+                secStyleBtnTexts[si] = sbt2;
+                secStyleBtnsPanel.Children.Add(sbBtn2);
+            }
+            Grid.SetColumn(secStyleBtnsPanel, 1);
+            secStyleOptRow.Children.Add(secStyleBtnsPanel);
+            tbDevStack.Children.Add(secStyleOptRow);
+
+            // Sub-row 3: Secondary Monitor Mirror & Phone Link toggles
+            Grid extraOptRow = new Grid { Margin = new Thickness(0, 0, 0, 7) };
+            extraOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            extraOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            extraOptRow.Children.Add(Program.BindRes(new TextBlock { Text = L("🖥 2. Monitör & 📱 Phone Link", "🖥 2nd Monitor & 📱 Phone Link"), FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel extraBtnsPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            Button btnToggleSecMon = CreateStyledIconButton("Transparent", "Transparent", L("İkinci monitör görev çubuğunda da göster", "Also show on secondary monitor taskbar"));
+            btnToggleSecMon.Padding = new Thickness(8, 3, 8, 3);
+            TextBlock txtToggleSecMon = new TextBlock { FontSize = 10, FontWeight = FontWeights.SemiBold };
+            btnToggleSecMon.Content = txtToggleSecMon;
+            Button btnTogglePhoneLink = CreateStyledIconButton("Transparent", "Transparent", L("Telefon Bağlantısı (Phone Link) üzerinden telefon pilini oku", "Read phone battery from Microsoft Phone Link"));
+            btnTogglePhoneLink.Padding = new Thickness(8, 3, 8, 3);
+            btnTogglePhoneLink.Margin = new Thickness(4, 0, 0, 0);
+            TextBlock txtTogglePhoneLink = new TextBlock { FontSize = 10, FontWeight = FontWeights.SemiBold };
+            btnTogglePhoneLink.Content = txtTogglePhoneLink;
+            extraBtnsPanel.Children.Add(btnToggleSecMon);
+            extraBtnsPanel.Children.Add(btnTogglePhoneLink);
+            Grid.SetColumn(extraBtnsPanel, 1);
+            extraOptRow.Children.Add(extraBtnsPanel);
+            tbDevStack.Children.Add(extraOptRow);
+
+            // Sub-row 3b: Wireless devices without battery percentage + indicator dot
+            Grid unknownBatOptRow = new Grid { Margin = new Thickness(0, 0, 0, 7) };
+            unknownBatOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            unknownBatOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            StackPanel unknownBatOptInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            unknownBatOptInfo.Children.Add(Program.BindRes(new TextBlock { Text = L("🎮 Pil Bilgisi Olmayan Cihazlar", "🎮 Unknown-Battery Devices"), FontSize = 11, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            unknownBatOptInfo.Children.Add(Program.BindRes(new TextBlock { Text = L("Pil yüzdesi iletmeyen bağlı kablosuz cihazları (örn. kumanda) görev çubuğunda göster", "Show connected wireless devices that don't report battery % on taskbar"), FontSize = 9.8, TextWrapping = TextWrapping.Wrap }, TextBlock.ForegroundProperty, "AppTextMuted"));
+            Grid.SetColumn(unknownBatOptInfo, 0);
+            unknownBatOptRow.Children.Add(unknownBatOptInfo);
+            Button btnToggleUnknownBat = CreateStyledIconButton("Transparent", "Transparent", L("Pil bilgisi olmayan kablosuz cihazları göster veya gizle", "Show or hide wireless devices without battery percentage"));
+            btnToggleUnknownBat.Padding = new Thickness(10, 3, 10, 3);
+            TextBlock txtToggleUnknownBat = new TextBlock { FontSize = 10.5, FontWeight = FontWeights.Bold };
+            btnToggleUnknownBat.Content = txtToggleUnknownBat;
+            Button btnToggleUnknownDot = CreateStyledIconButton("Transparent", "Transparent", L("Pil bilgisi olmayan cihaz ikonundaki gösterge noktasını göster veya gizle", "Show or hide the status indicator dot on unknown-battery device icons"));
+            btnToggleUnknownDot.Padding = new Thickness(8, 3, 8, 3);
+            btnToggleUnknownDot.Margin = new Thickness(4, 0, 0, 0);
+            TextBlock txtToggleUnknownDot = new TextBlock { FontSize = 10, FontWeight = FontWeights.SemiBold };
+            btnToggleUnknownDot.Content = txtToggleUnknownDot;
+            StackPanel unknownBatBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            unknownBatBtns.Children.Add(btnToggleUnknownBat);
+            unknownBatBtns.Children.Add(btnToggleUnknownDot);
+            Grid.SetColumn(unknownBatBtns, 1);
+            unknownBatOptRow.Children.Add(unknownBatBtns);
+            tbDevStack.Children.Add(unknownBatOptRow);
+
+            // Sub-row 4: Per-Monitor Horizontal Offset
+            Func<string, Button> makeOffsetBtn = (lbl) =>
+            {
+                Button ob = CreateStyledIconButton("Transparent", "Transparent", lbl);
+                ob.Padding = new Thickness(6, 2, 6, 2);
+                ob.Margin = new Thickness(2, 0, 0, 0);
+                ob.Content = Program.BindRes(new TextBlock { Text = lbl, FontSize = 10 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+                Program.BindRes(ob, Button.BackgroundProperty, "SetBtnBg");
+                Program.BindRes(ob, Button.BorderBrushProperty, "SetBtnBorder");
+                return ob;
+            };
+
+            Grid offsetOptRow = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            offsetOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            offsetOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            offsetOptRow.Children.Add(Program.BindRes(new TextBlock { Text = L("↔ Ana Monitör Kaydırma", "↔ Primary Monitor Offset"), FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel offsetBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Button btnOffLeft50 = makeOffsetBtn("◀◀");
+            btnOffLeft50.Margin = new Thickness(0);
+            btnOffLeft50.ToolTip = L("50 px sola kaydır", "Shift left 50 px");
+            Button btnOffLeft = makeOffsetBtn("◀");
+            btnOffLeft.ToolTip = L("10 px sola kaydır", "Shift left 10 px");
+            TextBlock txtOffVal = Program.BindRes(new TextBlock { FontSize = 10, FontWeight = FontWeights.Bold, Margin = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center, MinWidth = 44, TextAlignment = TextAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary");
+            Button btnOffRight = makeOffsetBtn("▶");
+            btnOffRight.Margin = new Thickness(0);
+            btnOffRight.ToolTip = L("10 px sağa kaydır", "Shift right 10 px");
+            Button btnOffRight50 = makeOffsetBtn("▶▶");
+            btnOffRight50.ToolTip = L("50 px sağa kaydır", "Shift right 50 px");
+            Button btnOffReset = CreateStyledIconButton("Transparent", "Transparent", L("Konumu sıfırla", "Reset offset"));
+            btnOffReset.Padding = new Thickness(6, 2, 6, 2);
+            btnOffReset.Margin = new Thickness(4, 0, 0, 0);
+            btnOffReset.Content = Program.BindRes(new TextBlock { Text = "0", FontSize = 10 }, TextBlock.ForegroundProperty, "AppTextMuted");
+            Program.BindRes(btnOffReset, Button.BackgroundProperty, "SetInputBg");
+            Program.BindRes(btnOffReset, Button.BorderBrushProperty, "SetBtnBorder");
+            offsetBtns.Children.Add(btnOffLeft50);
+            offsetBtns.Children.Add(btnOffLeft);
+            offsetBtns.Children.Add(txtOffVal);
+            offsetBtns.Children.Add(btnOffRight);
+            offsetBtns.Children.Add(btnOffRight50);
+            offsetBtns.Children.Add(btnOffReset);
+            Grid.SetColumn(offsetBtns, 1);
+            offsetOptRow.Children.Add(offsetBtns);
+            tbDevStack.Children.Add(offsetOptRow);
+
+            Grid secOffsetOptRow = new Grid { Visibility = showTaskbarOnSecondary ? Visibility.Visible : Visibility.Collapsed };
+            secOffsetOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            secOffsetOptRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            secOffsetOptRow.Children.Add(Program.BindRes(new TextBlock { Text = L("↔ 2. Monitör Kaydırma", "↔ 2nd Monitor Offset"), FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel secOffsetBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            Button btnSecOffLeft50 = makeOffsetBtn("◀◀");
+            btnSecOffLeft50.Margin = new Thickness(0);
+            btnSecOffLeft50.ToolTip = L("50 px sola kaydır", "Shift left 50 px");
+            Button btnSecOffLeft = makeOffsetBtn("◀");
+            btnSecOffLeft.ToolTip = L("10 px sola kaydır", "Shift left 10 px");
+            TextBlock txtSecOffVal = Program.BindRes(new TextBlock { FontSize = 10, FontWeight = FontWeights.Bold, Margin = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center, MinWidth = 44, TextAlignment = TextAlignment.Center }, TextBlock.ForegroundProperty, "AppTextSecondary");
+            Button btnSecOffRight = makeOffsetBtn("▶");
+            btnSecOffRight.Margin = new Thickness(0);
+            btnSecOffRight.ToolTip = L("10 px sağa kaydır", "Shift right 10 px");
+            Button btnSecOffRight50 = makeOffsetBtn("▶▶");
+            btnSecOffRight50.ToolTip = L("50 px sağa kaydır", "Shift right 50 px");
+            Button btnSecOffReset = CreateStyledIconButton("Transparent", "Transparent", L("Konumu sıfırla", "Reset offset"));
+            btnSecOffReset.Padding = new Thickness(6, 2, 6, 2);
+            btnSecOffReset.Margin = new Thickness(4, 0, 0, 0);
+            btnSecOffReset.Content = Program.BindRes(new TextBlock { Text = "0", FontSize = 10 }, TextBlock.ForegroundProperty, "AppTextMuted");
+            Program.BindRes(btnSecOffReset, Button.BackgroundProperty, "SetInputBg");
+            Program.BindRes(btnSecOffReset, Button.BorderBrushProperty, "SetBtnBorder");
+            secOffsetBtns.Children.Add(btnSecOffLeft50);
+            secOffsetBtns.Children.Add(btnSecOffLeft);
+            secOffsetBtns.Children.Add(txtSecOffVal);
+            secOffsetBtns.Children.Add(btnSecOffRight);
+            secOffsetBtns.Children.Add(btnSecOffRight50);
+            secOffsetBtns.Children.Add(btnSecOffReset);
+            Grid.SetColumn(secOffsetBtns, 1);
+            secOffsetOptRow.Children.Add(secOffsetBtns);
+            tbDevStack.Children.Add(secOffsetOptRow);
+
+            Button btnRestoreHidden = CreateStyledIconButton("Transparent", "Transparent", L("Gizlenen tüm cihazları tekrar göster", "Unhide all hidden taskbar devices"));
+            btnRestoreHidden.Margin = new Thickness(0, 7, 0, 0);
+            btnRestoreHidden.Padding = new Thickness(10, 4, 10, 4);
+            btnRestoreHidden.HorizontalAlignment = HorizontalAlignment.Left;
+            Program.BindRes(btnRestoreHidden, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnRestoreHidden, Button.BorderBrushProperty, "SetBtnBorder");
+            TextBlock txtRestoreHidden = Program.BindRes(new TextBlock { FontSize = 10, FontWeight = FontWeights.SemiBold }, TextBlock.ForegroundProperty, "AppTextPrimary");
+            btnRestoreHidden.Content = txtRestoreHidden;
+            tbDevStack.Children.Add(btnRestoreHidden);
+
+            taskbarDevCard.Child = tbDevStack;
             tabPanels[1].Children.Add(taskbarDevCard);
 
-            // Low Battery Notification Card (%10 Alert)
+            // Low Battery & Full Charge Notification Card
             Border lowBatCard = new Border
             {
                 CornerRadius = new CornerRadius(11),
@@ -11324,8 +13248,7 @@ namespace OpenWidget
                 Padding = new Thickness(13, 11, 13, 11),
                 Margin = new Thickness(0, 0, 0, 10)
             };
-            Program.BindRes(lowBatCard, Border.BackgroundProperty, notifyLowBattery ? "SetActiveCardBg" : "SetCardBg");
-            Program.BindRes(lowBatCard, Border.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetCardBorder");
+            StackPanel lowBatStack = new StackPanel();
             Grid lowBatTop = new Grid();
             lowBatTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             lowBatTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -11333,14 +13256,14 @@ namespace OpenWidget
             StackPanel lowBatInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
             lowBatInfo.Children.Add(Program.BindRes(new TextBlock
             {
-                Text = L("🪫 Düşük Pil Bildirimi (%10)", "🪫 Low Battery Alert (10%)"),
+                Text = L("🔔 Düşük & Tam Şarj Bildirimleri", "🔔 Low & Full Charge Alerts"),
                 FontSize = 12,
                 FontWeight = FontWeights.Bold,
                 TextWrapping = TextWrapping.Wrap
             }, TextBlock.ForegroundProperty, "AppTextPrimary"));
             lowBatInfo.Children.Add(Program.BindRes(new TextBlock
             {
-                Text = L("Kablosuz cihazların şarjı %10 veya altına düştüğünde Windows bildirimi gönderir", "Sends a Windows notification when any wireless device battery drops to 10% or below"),
+                Text = L("Seçilen düşük pil eşiğinde veya %100 tam dolumda Windows bildirimi gönderir", "Sends a Windows notification at your low battery threshold or on 100% full charge"),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 2, 0, 0)
@@ -11348,34 +13271,255 @@ namespace OpenWidget
             Grid.SetColumn(lowBatInfo, 0);
             lowBatTop.Children.Add(lowBatInfo);
 
-            Button btnToggleLowBat = CreateStyledIconButton("Transparent", "Transparent", L("Düşük pil bildirimini aç veya kapat", "Enable or disable low battery notifications"));
-            Program.BindRes(btnToggleLowBat, Button.BackgroundProperty, notifyLowBattery ? "SetActiveBtnBg" : "SetBtnBg");
-            Program.BindRes(btnToggleLowBat, Button.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetBtnBorder");
+            Button btnToggleLowBat = CreateStyledIconButton("Transparent", "Transparent", L("Düşük pil bildirimlerini aç veya kapat", "Enable or disable low battery notifications"));
             btnToggleLowBat.Padding = new Thickness(11, 5, 11, 5);
             btnToggleLowBat.MinWidth = 72;
             btnToggleLowBat.VerticalAlignment = VerticalAlignment.Center;
-            TextBlock txtToggleLowBat = Program.BindRes(new TextBlock
-            {
-                Text = notifyLowBattery ? L("✓ Açık", "✓ On") : L("Kapalı", "Off"),
-                FontSize = 11,
-                FontWeight = FontWeights.Bold
-            }, TextBlock.ForegroundProperty, notifyLowBattery ? "AppTextPrimary" : "AppTextDim");
+            TextBlock txtToggleLowBat = new TextBlock { FontSize = 11, FontWeight = FontWeights.Bold };
             btnToggleLowBat.Content = txtToggleLowBat;
-            btnToggleLowBat.Click += (s, e) =>
-            {
-                notifyLowBattery = !notifyLowBattery;
-                if (!notifyLowBattery) lowBatteryNotifiedKeys.Clear();
-                SaveSettings();
-                Program.BindRes(lowBatCard, Border.BackgroundProperty, notifyLowBattery ? "SetActiveCardBg" : "SetCardBg");
-                Program.BindRes(lowBatCard, Border.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetCardBorder");
-                Program.BindRes(btnToggleLowBat, Button.BackgroundProperty, notifyLowBattery ? "SetActiveBtnBg" : "SetBtnBg");
-                Program.BindRes(btnToggleLowBat, Button.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetBtnBorder");
-                txtToggleLowBat.Text = notifyLowBattery ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
-                Program.BindRes(txtToggleLowBat, TextBlock.ForegroundProperty, notifyLowBattery ? "AppTextPrimary" : "AppTextDim");
-            };
             Grid.SetColumn(btnToggleLowBat, 1);
             lowBatTop.Children.Add(btnToggleLowBat);
-            lowBatCard.Child = lowBatTop;
+            lowBatStack.Children.Add(lowBatTop);
+
+            lowBatStack.Children.Add(Program.BindRes(new Border { Height = 1, Margin = new Thickness(0, 9, 0, 8) }, Border.BackgroundProperty, "AppDividerBg"));
+
+            Grid threshRow = new Grid();
+            threshRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            threshRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            threshRow.Children.Add(Program.BindRes(new TextBlock { Text = L("⚠ Uyarı Eşiği & %100 Bildirimi", "⚠ Threshold & 100% Alert"), FontSize = 10.8, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            StackPanel threshBtnsPanel = new StackPanel { Orientation = Orientation.Horizontal };
+            int[] threshVals = { 10, 15, 20, 30 };
+            Button[] threshBtns = new Button[4];
+            TextBlock[] threshTexts = new TextBlock[4];
+            for (int ti = 0; ti < 4; ti++)
+            {
+                string pctStr = IsEn ? (threshVals[ti] + "%") : ("%" + threshVals[ti]);
+                Button tb = CreateStyledIconButton("Transparent", "Transparent", pctStr);
+                tb.Padding = new Thickness(7, 3, 7, 3);
+                tb.Margin = new Thickness(ti == 0 ? 0 : 4, 0, 0, 0);
+                TextBlock tt = new TextBlock { Text = pctStr, FontSize = 10, FontWeight = FontWeights.SemiBold };
+                tb.Content = tt;
+                threshBtns[ti] = tb;
+                threshTexts[ti] = tt;
+                threshBtnsPanel.Children.Add(tb);
+            }
+            Button btnToggleFullBat = CreateStyledIconButton("Transparent", "Transparent", L("Cihaz %100 dolunca bildirim gönder", "Notify when a device reaches 100% charge"));
+            btnToggleFullBat.Padding = new Thickness(8, 3, 8, 3);
+            btnToggleFullBat.Margin = new Thickness(6, 0, 0, 0);
+            TextBlock txtToggleFullBat = new TextBlock { FontSize = 10, FontWeight = FontWeights.SemiBold };
+            btnToggleFullBat.Content = txtToggleFullBat;
+            threshBtnsPanel.Children.Add(btnToggleFullBat);
+            Grid.SetColumn(threshBtnsPanel, 1);
+            threshRow.Children.Add(threshBtnsPanel);
+            lowBatStack.Children.Add(threshRow);
+
+            Action syncWirelessSettingsUi = () =>
+            {
+                Program.BindRes(taskbarDevCard, Border.BackgroundProperty, showTaskbarDevices ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(taskbarDevCard, Border.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleTbDev, Button.BackgroundProperty, showTaskbarDevices ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleTbDev, Button.BorderBrushProperty, showTaskbarDevices ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleTbDev.Text = showTaskbarDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
+                Program.BindRes(txtToggleTbDev, TextBlock.ForegroundProperty, showTaskbarDevices ? "AppTextPrimary" : "AppTextMuted");
+
+                Program.BindRes(btnToggleBatColors, Button.BackgroundProperty, taskbarBatteryColors ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleBatColors, Button.BorderBrushProperty, taskbarBatteryColors ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleBatColors.Text = taskbarBatteryColors ? L("✓ Renkli", "✓ Colored") : L("Nötr (Kapalı)", "Neutral (Off)");
+                Program.BindRes(txtToggleBatColors, TextBlock.ForegroundProperty, taskbarBatteryColors ? "AppTextPrimary" : "AppTextMuted");
+
+                for (int si = 0; si < 3; si++)
+                {
+                    bool act = string.Equals(taskbarBatteryStyle, styleKeys[si], StringComparison.OrdinalIgnoreCase);
+                    Program.BindRes(styleBtns[si], Button.BackgroundProperty, act ? "SetActiveBtnBg" : "SetInputBg");
+                    Program.BindRes(styleBtns[si], Button.BorderBrushProperty, act ? "SetAccentBorder" : "SetBtnBorder");
+                    Program.BindRes(styleBtnTexts[si], TextBlock.ForegroundProperty, act ? "AppTextPrimary" : "AppTextMuted");
+
+                    bool act2 = string.Equals(secondaryTaskbarBatteryStyle, styleKeys[si], StringComparison.OrdinalIgnoreCase);
+                    Program.BindRes(secStyleBtns[si], Button.BackgroundProperty, act2 ? "SetActiveBtnBg" : "SetInputBg");
+                    Program.BindRes(secStyleBtns[si], Button.BorderBrushProperty, act2 ? "SetAccentBorder" : "SetBtnBorder");
+                    Program.BindRes(secStyleBtnTexts[si], TextBlock.ForegroundProperty, act2 ? "AppTextPrimary" : "AppTextMuted");
+                }
+                secStyleOptRow.Visibility = showTaskbarOnSecondary ? Visibility.Visible : Visibility.Collapsed;
+
+                Program.BindRes(btnToggleSecMon, Button.BackgroundProperty, showTaskbarOnSecondary ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleSecMon, Button.BorderBrushProperty, showTaskbarOnSecondary ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleSecMon.Text = showTaskbarOnSecondary ? L("✓ 2. Monitör", "✓ 2nd Monitor") : L("2. Monitör", "2nd Monitor");
+                Program.BindRes(txtToggleSecMon, TextBlock.ForegroundProperty, showTaskbarOnSecondary ? "AppTextPrimary" : "AppTextMuted");
+
+                Program.BindRes(btnTogglePhoneLink, Button.BackgroundProperty, showPhoneLinkBattery ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnTogglePhoneLink, Button.BorderBrushProperty, showPhoneLinkBattery ? "SetAccentBorder" : "SetBtnBorder");
+                txtTogglePhoneLink.Text = showPhoneLinkBattery ? "✓ Phone Link" : "Phone Link";
+                Program.BindRes(txtTogglePhoneLink, TextBlock.ForegroundProperty, showPhoneLinkBattery ? "AppTextPrimary" : "AppTextMuted");
+
+                Program.BindRes(btnToggleUnknownBat, Button.BackgroundProperty, showUnknownBatteryDevices ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleUnknownBat, Button.BorderBrushProperty, showUnknownBatteryDevices ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleUnknownBat.Text = showUnknownBatteryDevices ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
+                Program.BindRes(txtToggleUnknownBat, TextBlock.ForegroundProperty, showUnknownBatteryDevices ? "AppTextPrimary" : "AppTextMuted");
+
+                btnToggleUnknownDot.Visibility = showUnknownBatteryDevices ? Visibility.Visible : Visibility.Collapsed;
+                Program.BindRes(btnToggleUnknownDot, Button.BackgroundProperty, showUnknownBatteryDot ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleUnknownDot, Button.BorderBrushProperty, showUnknownBatteryDot ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleUnknownDot.Text = showUnknownBatteryDot ? L("✓ Gösterge Noktası", "✓ Status Dot") : L("Gösterge Noktası", "Status Dot");
+                Program.BindRes(txtToggleUnknownDot, TextBlock.ForegroundProperty, showUnknownBatteryDot ? "AppTextPrimary" : "AppTextMuted");
+
+                txtOffVal.Text = (taskbarOffsetX >= 0 ? "+" : "") + taskbarOffsetX + " px";
+                secOffsetOptRow.Visibility = showTaskbarOnSecondary ? Visibility.Visible : Visibility.Collapsed;
+                txtSecOffVal.Text = (secondaryTaskbarOffsetX >= 0 ? "+" : "") + secondaryTaskbarOffsetX + " px";
+                btnRestoreHidden.Visibility = hiddenTaskbarDeviceKeys.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                txtRestoreHidden.Text = L("👁 Gizli Cihazları Göster (", "👁 Unhide Hidden Devices (") + hiddenTaskbarDeviceKeys.Count + ")";
+
+                Program.BindRes(lowBatCard, Border.BackgroundProperty, notifyLowBattery ? "SetActiveCardBg" : "SetCardBg");
+                Program.BindRes(lowBatCard, Border.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetCardBorder");
+                Program.BindRes(btnToggleLowBat, Button.BackgroundProperty, notifyLowBattery ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleLowBat, Button.BorderBrushProperty, notifyLowBattery ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleLowBat.Text = notifyLowBattery ? L("✓ Açık", "✓ On") : L("Kapalı", "Off");
+                Program.BindRes(txtToggleLowBat, TextBlock.ForegroundProperty, notifyLowBattery ? "AppTextPrimary" : "AppTextMuted");
+
+                for (int ti = 0; ti < 4; ti++)
+                {
+                    bool act = (lowBatteryThreshold == threshVals[ti]);
+                    Program.BindRes(threshBtns[ti], Button.BackgroundProperty, act ? "SetActiveBtnBg" : "SetInputBg");
+                    Program.BindRes(threshBtns[ti], Button.BorderBrushProperty, act ? "SetAccentBorder" : "SetBtnBorder");
+                    Program.BindRes(threshTexts[ti], TextBlock.ForegroundProperty, act ? "AppTextPrimary" : "AppTextMuted");
+                }
+                Program.BindRes(btnToggleFullBat, Button.BackgroundProperty, notifyBatteryFull ? "SetActiveBtnBg" : "SetInputBg");
+                Program.BindRes(btnToggleFullBat, Button.BorderBrushProperty, notifyBatteryFull ? "SetAccentBorder" : "SetBtnBorder");
+                txtToggleFullBat.Text = notifyBatteryFull ? L("✓ %100 Doldu", "✓ 100% Full") : L("%100 Doldu", "100% Full");
+                Program.BindRes(txtToggleFullBat, TextBlock.ForegroundProperty, notifyBatteryFull ? "AppTextPrimary" : "AppTextMuted");
+            };
+
+            refreshWirelessSettingsUiAction = syncWirelessSettingsUi;
+            syncWirelessSettingsUi();
+
+            btnToggleTbDev.Click += (s, e) => { SetTaskbarDevicesVisible(!showTaskbarDevices); syncWirelessSettingsUi(); };
+            btnToggleBatColors.Click += (s, e) =>
+            {
+                taskbarBatteryColors = !taskbarBatteryColors;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                RefreshWirelessRowColors();
+                RefreshTaskbarDevicesOverlayUi();
+                syncWirelessSettingsUi();
+            };
+            for (int si = 0; si < 3; si++)
+            {
+                string sk = styleKeys[si];
+                styleBtns[si].Click += (s, e) =>
+                {
+                    taskbarBatteryStyle = sk;
+                    SaveSettings();
+                    lastTaskbarDevicesSignature = "";
+                    RefreshTaskbarDevicesOverlayUi();
+                    syncWirelessSettingsUi();
+                };
+                secStyleBtns[si].Click += (s, e) =>
+                {
+                    secondaryTaskbarBatteryStyle = sk;
+                    SaveSettings();
+                    lastTaskbarDevicesSignature = "";
+                    RefreshTaskbarDevicesOverlayUi();
+                    syncWirelessSettingsUi();
+                };
+            }
+            btnToggleSecMon.Click += (s, e) =>
+            {
+                showTaskbarOnSecondary = !showTaskbarOnSecondary;
+                SaveSettings();
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                lastTaskbarDevicesSignature = "";
+                RefreshTaskbarDevicesOverlayUi();
+                syncWirelessSettingsUi();
+            };
+            btnTogglePhoneLink.Click += (s, e) =>
+            {
+                showPhoneLinkBattery = !showPhoneLinkBattery;
+                SaveSettings();
+                syncWirelessSettingsUi();
+                Task.Run(() => PollWirelessDevicesAsync(true));
+            };
+            btnToggleUnknownBat.Click += (s, e) =>
+            {
+                showUnknownBatteryDevices = !showUnknownBatteryDevices;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                syncWirelessSettingsUi();
+                Task.Run(() => PollWirelessDevicesAsync(false));
+            };
+            btnToggleUnknownDot.Click += (s, e) =>
+            {
+                showUnknownBatteryDot = !showUnknownBatteryDot;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                RefreshTaskbarDevicesOverlayUi();
+                syncWirelessSettingsUi();
+            };
+            Action<int> adjustPrimaryOff = (delta) =>
+            {
+                taskbarOffsetX = Math.Max(-800, Math.Min(400, taskbarOffsetX + delta));
+                SaveSettings();
+                lastTaskbarOverlayX = int.MinValue;
+                UpdateTaskbarDevicesOverlayState();
+                syncWirelessSettingsUi();
+            };
+            btnOffLeft50.Click += (s, e) => adjustPrimaryOff(-50);
+            btnOffLeft.Click += (s, e) => adjustPrimaryOff(-10);
+            btnOffRight.Click += (s, e) => adjustPrimaryOff(10);
+            btnOffRight50.Click += (s, e) => adjustPrimaryOff(50);
+            btnOffReset.Click += (s, e) =>
+            {
+                taskbarOffsetX = 0;
+                SaveSettings();
+                lastTaskbarOverlayX = int.MinValue;
+                UpdateTaskbarDevicesOverlayState();
+                syncWirelessSettingsUi();
+            };
+            Action<int> adjustSecondaryOff = (delta) =>
+            {
+                secondaryTaskbarOffsetX = Math.Max(-800, Math.Min(400, secondaryTaskbarOffsetX + delta));
+                SaveSettings();
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                UpdateTaskbarDevicesOverlayState();
+                syncWirelessSettingsUi();
+            };
+            btnSecOffLeft50.Click += (s, e) => adjustSecondaryOff(-50);
+            btnSecOffLeft.Click += (s, e) => adjustSecondaryOff(-10);
+            btnSecOffRight.Click += (s, e) => adjustSecondaryOff(10);
+            btnSecOffRight50.Click += (s, e) => adjustSecondaryOff(50);
+            btnSecOffReset.Click += (s, e) =>
+            {
+                secondaryTaskbarOffsetX = 0;
+                SaveSettings();
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                UpdateTaskbarDevicesOverlayState();
+                syncWirelessSettingsUi();
+            };
+            btnRestoreHidden.Click += (s, e) =>
+            {
+                hiddenTaskbarDeviceKeys.Clear();
+                SaveSettings();
+                syncWirelessSettingsUi();
+                Task.Run(() => PollWirelessDevicesAsync(true));
+                ShowToast(L("Gizlenen cihazlar görev çubuğunda tekrar gösteriliyor", "Hidden devices restored on taskbar"));
+            };
+
+            btnToggleLowBat.Click += (s, e) => { notifyLowBattery = !notifyLowBattery; if (!notifyLowBattery) lowBatteryNotifiedKeys.Clear(); SaveSettings(); syncWirelessSettingsUi(); };
+            for (int ti = 0; ti < 4; ti++)
+            {
+                int val = threshVals[ti];
+                threshBtns[ti].Click += (s, e) =>
+                {
+                    lowBatteryThreshold = val;
+                    lowBatteryNotifiedKeys.Clear();
+                    SaveSettings();
+                    lastTaskbarDevicesSignature = "";
+                    RefreshWirelessRowColors();
+                    RefreshTaskbarDevicesOverlayUi();
+                    syncWirelessSettingsUi();
+                };
+            }
+            btnToggleFullBat.Click += (s, e) => { notifyBatteryFull = !notifyBatteryFull; SaveSettings(); syncWirelessSettingsUi(); };
+
+            lowBatCard.Child = lowBatStack;
             tabPanels[1].Children.Add(lowBatCard);
 
             // =========================================================
@@ -11662,6 +13806,11 @@ namespace OpenWidget
             syncTabsUi();
             card.Child = rootLayout;
             settingsWindow.Content = card;
+            settingsWindow.Closed += (s, e) =>
+            {
+                refreshWirelessSettingsUiAction = null;
+                settingsWindow = null;
+            };
             settingsWindow.Show();
         }
 
@@ -12507,7 +14656,7 @@ namespace OpenWidget
                 DiscoverAndSyncMonitors(true);
                 FetchWeatherAsync();
                 UpdatePingAsync();
-                PollWirelessDevicesAsync();
+                PollWirelessDevicesAsync(true);
             });
 
             clipboardHistory.Add(new ClipboardEntry { Text = L("OpenWidget Masaüstü Hazır", "OpenWidget Desktop Ready"), Time = DateTime.Now.ToString("HH:mm") });
@@ -12556,7 +14705,7 @@ namespace OpenWidget
                     UpdatePingAsync();
                     if (pollWirelessNow)
                     {
-                        PollWirelessDevicesAsync();
+                        PollWirelessDevicesAsync(false);
                     }
                     if (trimNow)
                     {
@@ -12921,142 +15070,456 @@ namespace OpenWidget
         // ==========================================
         // UNIVERSAL WIRELESS PERIPHERALS BATTERY SCAN
         // ==========================================
-        private Brush GetWirelessStatusBrush(int pct, bool isCharging)
+        private void ScheduleAdaptiveWirelessBurst()
         {
-            if (isCharging) return HexBrush("#22C55E");
-            if (pct > 0 && pct <= 10) return HexBrush("#EF4444");
-            return HexBrush(accentColorHex);
-        }
-
-        private void CheckAndNotifyLowBattery(string key, string name, int pct, bool isCharging, bool isAsleep)
-        {
-            if (string.IsNullOrEmpty(key)) return;
-            if (!notifyLowBattery)
+            Dispatcher.BeginInvoke(new Action(() =>
             {
-                lowBatteryNotifiedKeys.Remove(key);
-                return;
-            }
-            if (isAsleep || pct <= 0 || pct > 100) return;
-            if (isCharging || pct > 20)
-            {
-                lowBatteryNotifiedKeys.Remove(key);
-                return;
-            }
-            if (pct <= 10 && !lowBatteryNotifiedKeys.Contains(key))
-            {
-                lowBatteryNotifiedKeys.Add(key);
-                try
+                wirelessBurstPrevCount = lastWirelessCount;
+                wirelessBurstStep = 0;
+                if (wirelessBurstTimer == null)
                 {
-                    if (trayIcon != null)
+                    wirelessBurstTimer = new DispatcherTimer();
+                    wirelessBurstTimer.Tick += (s, e) =>
                     {
-                        trayIcon.ShowBalloonTip(
-                            6000,
-                            L("🪫 Düşük Pil Uyarısı", "🪫 Low Battery Alert"),
-                            string.Format(L("{0} şarjı %{1} seviyesine düştü!", "{0} battery is down to {1}%!"), name, pct),
-                            System.Windows.Forms.ToolTipIcon.Warning);
-                    }
+                        wirelessBurstTimer.Stop();
+                        if (wirelessBurstStep > 0 && lastWirelessCount > wirelessBurstPrevCount && wirelessBurstStep >= 2)
+                            return;
+                        Task.Run(() => PollWirelessDevicesAsync(true));
+                        wirelessBurstStep++;
+                        if (wirelessBurstStep == 1)
+                        {
+                            wirelessBurstTimer.Interval = TimeSpan.FromSeconds(3);
+                            wirelessBurstTimer.Start();
+                        }
+                        else if (wirelessBurstStep == 2)
+                        {
+                            wirelessBurstTimer.Interval = TimeSpan.FromSeconds(5);
+                            wirelessBurstTimer.Start();
+                        }
+                    };
                 }
-                catch { }
-            }
+                wirelessBurstTimer.Stop();
+                wirelessBurstTimer.Interval = TimeSpan.FromSeconds(2);
+                wirelessBurstTimer.Start();
+            }));
         }
 
-        private void PollWirelessDevicesAsync()
+        private string FormatFreshnessAgo(ulong lastTick, ulong nowTick)
+        {
+            if (lastTick == 0 || nowTick <= lastTick) return L("Az önce", "Just now");
+            double sec = (nowTick - lastTick) / 1000.0;
+            if (sec < 45.0) return L("Az önce", "Just now");
+            int min = (int)Math.Round(sec / 60.0);
+            if (min < 60) return min + L(" dk önce", "m ago");
+            int hr = min / 60;
+            return hr + L(" sa önce", "h ago");
+        }
+
+        private string ComputeBatteryEstimateText(List<BatterySample> samples, bool isCharging, int currentPct)
+        {
+            if (samples == null || samples.Count < 2 || currentPct <= 0) return "";
+            int startIdx = -1;
+            for (int i = samples.Count - 1; i >= 0; i--)
+            {
+                if (samples[i].IsCharging != isCharging) break;
+                startIdx = i;
+            }
+            if (startIdx < 0 || startIdx >= samples.Count - 1) return "";
+            BatterySample first = samples[startIdx];
+            BatterySample last = samples[samples.Count - 1];
+            double hours = (last.Tick - first.Tick) / 3600000.0;
+            if (hours < 0.05) return ""; // need >= 3 minutes span
+            int delta = last.Pct - first.Pct;
+            if (!isCharging && delta < -1)
+            {
+                double ratePerHr = (-delta) / hours;
+                if (ratePerHr < 0.2) return "";
+                double remHr = currentPct / ratePerHr;
+                if (remHr > 240.0) return "";
+                if (remHr >= 1.5) return string.Format(L("~{0:0} sa kaldı", "~{0:0}h left"), Math.Round(remHr));
+                return string.Format(L("~{0:0} dk kaldı", "~{0:0}m left"), Math.Max(5, Math.Round(remHr * 60.0)));
+            }
+            if (isCharging && delta > 1 && currentPct < 100)
+            {
+                double ratePerHr = delta / hours;
+                if (ratePerHr < 1.0) return "";
+                double remMin = ((100 - currentPct) / ratePerHr) * 60.0;
+                if (remMin > 360.0) return "";
+                return string.Format(L("~{0:0} dk içinde dolar", "~{0:0}m to full"), Math.Max(1, Math.Round(remMin)));
+            }
+            return "";
+        }
+
+        private static string BuildDeviceMicroTag(string name, int sameKindCount)
+        {
+            if (sameKindCount < 2 || string.IsNullOrWhiteSpace(name)) return "";
+            string clean = Regex.Replace(name, @"(?i)\b(?:logitech|razer|corsair|steelseries|hyperx|asus|rog|samsung|sony|anker|soundcore|wireless|gaming|mouse|headset|headphone|keyboard|controller|gamepad|earbuds|pro|mini|lite|edition)\b", " ").Trim();
+            if (string.IsNullOrWhiteSpace(clean)) clean = name.Trim();
+            string[] parts = clean.Split(new char[] { ' ', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return "";
+            string tok = parts[parts.Length > 1 && parts[0].Length <= 1 ? 1 : 0];
+            if (tok.Length > 3) tok = tok.Substring(0, 3);
+            return tok.ToUpperInvariant();
+        }
+
+        private void PollWirelessDevicesAsync(bool forceRescan)
         {
             if (Interlocked.CompareExchange(ref wirelessPollingBusy, 1, 0) != 0) return;
             try
             {
                 bool en = IsEn;
-                List<WirelessDeviceReading> activeList = WirelessBatteryNative.ScanActiveWirelessDevices(en, wirelessLastPcts, wirelessLastHz);
+                List<WirelessDeviceReading> rawList = WirelessBatteryNative.ScanActiveWirelessDevices(en, wirelessLastPcts, wirelessLastHz, showPhoneLinkBattery);
+                ulong nowTick = GetTickCount64();
 
                 Dispatcher.Invoke(() =>
                 {
                     if (panelWirelessContent == null || wirelessHeaderGrid == null) return;
 
-                    bool countChanged = (activeList.Count != lastWirelessCount);
-                    lastWirelessCount = activeList.Count;
+                    // Live normalized names map so same device on cable/BT suppresses stale grace clone
+                    HashSet<string> liveNormNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    HashSet<string> seenLiveKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    List<WirelessDeviceReading> resolvedList = new List<WirelessDeviceReading>(rawList.Count);
+
+                    for (int i = 0; i < rawList.Count; i++)
+                    {
+                        WirelessDeviceReading dev = rawList[i];
+                        seenLiveKeys.Add(dev.IdKey);
+
+                        WirelessDeviceHistoryState hist;
+                        if (!wirelessHistoryByKey.TryGetValue(dev.IdKey, out hist))
+                        {
+                            hist = new WirelessDeviceHistoryState();
+                            wirelessHistoryByKey[dev.IdKey] = hist;
+                        }
+
+                        if (!dev.IsAsleep)
+                        {
+                            liveNormNames.Add((dev.Name ?? "").Trim());
+                            if (dev.HasBatteryPct && dev.BarPct > 0)
+                            {
+                                // SmoothCharging: avoid sudden firmware % dip right when plugging cable
+                                if (!dev.IsCharging)
+                                {
+                                    hist.LastNonChargingPct = dev.BarPct;
+                                    hist.LastNonChargingTick = nowTick;
+                                }
+                                else if (hist.LastNonChargingPct > 0 && (nowTick - hist.LastNonChargingTick) < 43200000UL && dev.BarPct < hist.LastNonChargingPct)
+                                {
+                                    dev.BarPct = hist.LastNonChargingPct;
+                                    dev.PctText = en ? (dev.BarPct + "%") : ("%" + dev.BarPct);
+                                }
+
+                                if (hist.Samples.Count == 0 ||
+                                    hist.Samples[hist.Samples.Count - 1].Pct != dev.BarPct ||
+                                    hist.Samples[hist.Samples.Count - 1].IsCharging != dev.IsCharging)
+                                {
+                                    hist.Samples.Add(new BatterySample { Tick = nowTick, Pct = dev.BarPct, IsCharging = dev.IsCharging });
+                                    if (hist.Samples.Count > 16) hist.Samples.RemoveAt(0);
+                                }
+                            }
+                            hist.MissCount = 0;
+                            hist.LastConfirmedTick = nowTick;
+                            hist.LastReading = dev;
+                            resolvedList.Add(dev);
+                        }
+                        else
+                        {
+                            // Native driver reported Sleep (CompX/Razer/DriverCore/PhoneLink)
+                            hist.MissCount++;
+                            ulong graceMs = (string.Equals(dev.Via, "Bluetooth", StringComparison.OrdinalIgnoreCase) || string.Equals(dev.Via, "Phone Link", StringComparison.OrdinalIgnoreCase)) ? 180000UL : 900000UL;
+                            if (hist.LastConfirmedTick == 0) hist.LastConfirmedTick = nowTick;
+                            if ((nowTick - hist.LastConfirmedTick) <= graceMs)
+                            {
+                                if (hist.MissCount == 1 && hist.LastReading != null && !hist.LastReading.IsAsleep)
+                                {
+                                    WirelessDeviceReading hold = new WirelessDeviceReading
+                                    {
+                                        IdKey = dev.IdKey, Icon = dev.Icon, Name = dev.Name, Detail = hist.LastReading.Detail,
+                                        PctText = hist.LastReading.PctText, BarPct = hist.LastReading.BarPct, HasBatteryPct = hist.LastReading.HasBatteryPct,
+                                        IsCharging = hist.LastReading.IsCharging, IsAsleep = false, Via = dev.Via, KindHint = dev.KindHint,
+                                        LeftPct = dev.LeftPct, RightPct = dev.RightPct, CasePct = dev.CasePct, IsFull = hist.LastReading.IsFull
+                                    };
+                                    resolvedList.Add(hold);
+                                }
+                                else
+                                {
+                                    resolvedList.Add(dev);
+                                }
+                            }
+                        }
+                    }
+
+                    // 2-Miss Hysteresis + Grace TTL for devices that temporarily dropped from scan (e.g. Logitech sleeping)
+                    List<string> expiredHistKeys = new List<string>();
+                    foreach (var kv in wirelessHistoryByKey)
+                    {
+                        if (seenLiveKeys.Contains(kv.Key)) continue;
+                        WirelessDeviceHistoryState hist = kv.Value;
+                        if (hist.LastReading == null || !hist.LastReading.HasBatteryPct || hist.LastReading.BarPct <= 0)
+                        {
+                            expiredHistKeys.Add(kv.Key);
+                            continue;
+                        }
+                        if (liveNormNames.Contains((hist.LastReading.Name ?? "").Trim()))
+                        {
+                            expiredHistKeys.Add(kv.Key);
+                            continue;
+                        }
+                        hist.MissCount++;
+                        ulong graceMs = (string.Equals(hist.LastReading.Via, "Bluetooth", StringComparison.OrdinalIgnoreCase) || string.Equals(hist.LastReading.Via, "Phone Link", StringComparison.OrdinalIgnoreCase)) ? 180000UL : 900000UL;
+                        if ((nowTick - hist.LastConfirmedTick) > graceMs)
+                        {
+                            expiredHistKeys.Add(kv.Key);
+                            continue;
+                        }
+                        bool markAsleep = (hist.MissCount >= 2);
+                        WirelessDeviceReading src = hist.LastReading;
+                        resolvedList.Add(new WirelessDeviceReading
+                        {
+                            IdKey = src.IdKey,
+                            Icon = src.Icon,
+                            Name = src.Name,
+                            Detail = markAsleep ? ((src.Via ?? "2.4 GHz") + L(" • Uyku", " • Sleep")) : src.Detail,
+                            PctText = src.PctText,
+                            BarPct = src.BarPct,
+                            HasBatteryPct = src.HasBatteryPct,
+                            IsCharging = markAsleep ? false : src.IsCharging,
+                            IsAsleep = markAsleep,
+                            Via = src.Via,
+                            KindHint = src.KindHint,
+                            LeftPct = src.LeftPct,
+                            RightPct = src.RightPct,
+                            CasePct = src.CasePct,
+                            IsFull = src.IsFull
+                        });
+                    }
+                    for (int i = 0; i < expiredHistKeys.Count; i++) wirelessHistoryByKey.Remove(expiredHistKeys[i]);
+
+                    bool visChanged = (resolvedList.Count != lastWirelessCount);
+                    lastWirelessCount = resolvedList.Count;
 
                     foreach (var kv in wirelessRowCache)
                     {
                         kv.Value.Row.Visibility = Visibility.Collapsed;
                     }
 
-                    foreach (WirelessDeviceReading dev in activeList)
+                    foreach (WirelessDeviceReading dev in resolvedList)
                     {
+                        string customName;
+                        string displayName = (renamedWirelessDevices.TryGetValue(dev.IdKey, out customName) && !string.IsNullOrWhiteSpace(customName)) ? customName : dev.Name;
+
                         WirelessRowUi ui;
                         if (!wirelessRowCache.TryGetValue(dev.IdKey, out ui))
                         {
                             ui = new WirelessRowUi();
-                            ui.Row = CreateWirelessDeviceRow(dev.Icon, dev.Name, dev.Detail, false, out ui.Label, out ui.Detail, out ui.Fill, out ui.Pct);
+                            ui.Row = CreateWirelessDeviceRow(dev.Icon, displayName, dev.Detail, false, out ui.Label, out ui.Detail, out ui.Fill, out ui.Pct);
                             wirelessRowCache[dev.IdKey] = ui;
                             panelWirelessContent.Children.Add(ui.Row);
                         }
+                        if (ui.Row.Visibility != Visibility.Visible) visChanged = true;
                         ui.Row.Visibility = Visibility.Visible;
                         ui.HasBatteryPct = dev.HasBatteryPct;
                         ui.IsCharging = dev.HasBatteryPct && dev.IsCharging;
                         ui.BarPct = dev.HasBatteryPct ? dev.BarPct : 0;
-                        Brush statusBrush = GetWirelessStatusBrush(ui.BarPct, ui.IsCharging);
-                        ui.Label.Text = dev.Name;
-                        ui.Label.ToolTip = dev.Name;
+
+                        Brush statusBrush = GetWirelessStatusBrush(ui.HasBatteryPct ? ui.BarPct : -1, ui.IsCharging);
+                        ui.Label.Text = displayName;
+                        ui.Label.ToolTip = displayName;
                         ui.Detail.Text = dev.Detail;
-                        ui.Detail.ToolTip = dev.HasBatteryPct
+                        string tip = dev.HasBatteryPct
                             ? dev.Detail
-                            : (dev.Detail + (en ? " — This controller/connection does not report battery % to Windows" : " — Bu kumanda/bağlantı Windows'a pil yüzdesi iletmiyor"));
+                            : (dev.Detail + L(" — Bu kumanda/bağlantı Windows'a pil yüzdesi iletmiyor.", " — This controller/connection does not report battery % to Windows."));
+                        ui.Detail.ToolTip = tip;
+                        ui.Row.ToolTip = dev.HasBatteryPct ? null : tip;
                         ui.Pct.Text = dev.PctText;
                         ui.Pct.Foreground = statusBrush;
                         ui.Fill.Background = statusBrush;
+                        ui.Row.Opacity = dev.IsAsleep ? 0.65 : 1.0;
                         Border trackBorder = ui.Fill != null ? (ui.Fill.Parent as Border) : null;
                         if (trackBorder != null) trackBorder.Visibility = dev.HasBatteryPct ? Visibility.Visible : Visibility.Collapsed;
                         ui.Fill.Width = (dev.HasBatteryPct && dev.BarPct > 0) ? Math.Max(3, (42.0 * dev.BarPct) / 100.0) : 0;
 
-                        if (dev.HasBatteryPct)
+                        if (dev.HasBatteryPct && !dev.IsAsleep)
                         {
-                            CheckAndNotifyLowBattery(dev.IdKey, dev.Name, dev.BarPct, dev.IsCharging, dev.IsAsleep);
+                            CheckAndNotifyBatteryAlerts(dev.IdKey, displayName, dev.BarPct, dev.IsCharging);
                         }
                     }
 
-                    Visibility targetVis = (showSecWireless && activeList.Count > 0) ? Visibility.Visible : Visibility.Collapsed;
-                    if (secContainerWireless != null && secContainerWireless.Visibility != targetVis)
+                    Visibility targetSecVis = (showSecWireless && resolvedList.Count > 0) ? Visibility.Visible : Visibility.Collapsed;
+                    if (secContainerWireless != null && secContainerWireless.Visibility != targetSecVis)
                     {
                         ApplyLayoutAndVisibility();
-                        countChanged = true;
+                        visChanged = true;
                     }
 
-                    if (countChanged && isWindowInitialized)
+                    if (visChanged && isWindowInitialized)
                     {
                         FitHeightToContentIfCompact();
                     }
 
                     latestTaskbarDevices.Clear();
-                    foreach (WirelessDeviceReading dev in activeList)
+                    List<TaskbarDeviceItem> orderedTaskbar = new List<TaskbarDeviceItem>();
+                    Dictionary<string, int> kindCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    foreach (WirelessDeviceReading dev in resolvedList)
                     {
-                        if (!dev.HasBatteryPct || dev.BarPct <= 0) continue;
-                        string kind = "Gamepad";
-                        if (dev.Icon == "🎧") kind = "Headset";
-                        else if (dev.Icon == "🖱") kind = "Mouse";
-                        else if (dev.Icon == "⌨") kind = "Keyboard";
-                        else if (dev.Name != null)
+                        bool hasPct = dev.HasBatteryPct && dev.BarPct > 0;
+                        if (!hasPct && !showUnknownBatteryDevices) continue;
+                        if (hiddenTaskbarDeviceKeys.Contains(dev.IdKey)) continue;
+
+                        string kind = !string.IsNullOrEmpty(dev.KindHint) ? dev.KindHint : "Gamepad";
+                        if (string.IsNullOrEmpty(dev.KindHint))
                         {
-                            string ln = dev.Name.ToLowerInvariant();
-                            if (ln.Contains("mouse") || ln.Contains("scyrox") || ln.Contains("viper") || ln.Contains("superlight")) kind = "Mouse";
-                            else if (ln.Contains("head") || ln.Contains("audio") || ln.Contains("hyperx") || ln.Contains("buds") || ln.Contains("airpod")) kind = "Headset";
-                            else if (ln.Contains("key")) kind = "Keyboard";
+                            if (dev.Icon == "🎧") kind = "Headset";
+                            else if (dev.Icon == "🖱") kind = "Mouse";
+                            else if (dev.Icon == "⌨") kind = "Keyboard";
+                            else if (dev.Icon == "📱") kind = "Phone";
+                            else if (dev.Icon == "🔊") kind = "Speaker";
+                            else if (dev.Icon == "🎙") kind = "Mic";
                         }
-                        latestTaskbarDevices.Add(new TaskbarDeviceItem
+
+                        string customName;
+                        string displayName = (renamedWirelessDevices.TryGetValue(dev.IdKey, out customName) && !string.IsNullOrWhiteSpace(customName)) ? customName : dev.Name;
+
+                        WirelessDeviceHistoryState hState;
+                        wirelessHistoryByKey.TryGetValue(dev.IdKey, out hState);
+                        string freshText = (hState != null) ? FormatFreshnessAgo(hState.LastConfirmedTick, nowTick) : L("Az önce", "Just now");
+                        string estText = (hasPct && hState != null && !dev.IsAsleep) ? ComputeBatteryEstimateText(hState.Samples, dev.IsCharging, dev.BarPct) : "";
+
+                        int kc = 0;
+                        kindCounts.TryGetValue(kind, out kc);
+                        kindCounts[kind] = kc + 1;
+
+                        orderedTaskbar.Add(new TaskbarDeviceItem
                         {
+                            IdKey = dev.IdKey,
                             Kind = kind,
-                            Name = dev.Name,
-                            Pct = dev.BarPct,
+                            Name = displayName,
+                            RawName = dev.Name,
+                            Pct = hasPct ? dev.BarPct : -1,
+                            HasBatteryPct = hasPct,
                             Detail = dev.Detail,
-                            IsCharging = dev.IsCharging
+                            IsCharging = hasPct && dev.IsCharging,
+                            IsAsleep = dev.IsAsleep,
+                            IsFull = hasPct && (dev.IsFull || (dev.IsCharging && dev.BarPct >= 100)),
+                            Via = !string.IsNullOrEmpty(dev.Via) ? dev.Via : "2.4 GHz",
+                            LeftPct = dev.LeftPct,
+                            RightPct = dev.RightPct,
+                            CasePct = dev.CasePct,
+                            FreshnessText = freshText,
+                            EstimateText = estText
                         });
                     }
+                    for (int i = 0; i < orderedTaskbar.Count; i++)
+                    {
+                        int kc;
+                        kindCounts.TryGetValue(orderedTaskbar[i].Kind, out kc);
+                        if (kc >= 2) orderedTaskbar[i].MicroTag = BuildDeviceMicroTag(orderedTaskbar[i].Name, kc);
+                    }
+                    orderedTaskbar.Sort((a, b) =>
+                    {
+                        int ia = taskbarDeviceOrder.IndexOf(a.IdKey);
+                        int ib = taskbarDeviceOrder.IndexOf(b.IdKey);
+                        if (ia >= 0 && ib >= 0) return ia.CompareTo(ib);
+                        if (ia >= 0) return -1;
+                        if (ib >= 0) return 1;
+                        Func<string, int> rank = k =>
+                            (k == "Headset" || k == "Earbuds") ? 0 :
+                            (k == "Mouse" ? 1 :
+                            (k == "Keyboard" ? 2 :
+                            (k == "Gamepad" ? 3 :
+                            (k == "Speaker" ? 4 :
+                            (k == "Mic" ? 5 : 6)))));
+                        return rank(a.Kind).CompareTo(rank(b.Kind));
+                    });
+                    latestTaskbarDevices.AddRange(orderedTaskbar);
                     RefreshTaskbarDevicesOverlayUi();
+                    UpdateActiveFlyoutIfOpen();
                 });
             }
             catch { }
             finally
             {
                 Interlocked.Exchange(ref wirelessPollingBusy, 0);
+            }
+        }
+
+        private Brush GetWirelessStatusBrush(int pct, bool isCharging)
+        {
+            if (taskbarBatteryColors)
+            {
+                if (isCharging) return HexBrush("#22C55E");
+                int thr = lowBatteryThreshold > 0 ? lowBatteryThreshold : 10;
+                if (pct > 0 && pct <= thr) return HexBrush("#EF4444");
+            }
+            return HexBrush(accentColorHex);
+        }
+
+        private void RefreshWirelessRowColors()
+        {
+            foreach (WirelessRowUi wui in wirelessRowCache.Values)
+            {
+                Brush br = GetWirelessStatusBrush(wui.HasBatteryPct ? wui.BarPct : -1, wui.HasBatteryPct && wui.IsCharging);
+                if (wui.Fill != null) wui.Fill.Background = br;
+                if (wui.Pct != null) wui.Pct.Foreground = br;
+            }
+        }
+
+        private void CheckAndNotifyBatteryAlerts(string key, string displayName, int pct, bool isCharging)
+        {
+            if (string.IsNullOrEmpty(key) || pct <= 0) return;
+            WirelessDeviceHistoryState hs;
+            if (!wirelessHistoryByKey.TryGetValue(key, out hs))
+            {
+                hs = new WirelessDeviceHistoryState { LastConfirmedTick = GetTickCount64() };
+                wirelessHistoryByKey[key] = hs;
+            }
+
+            // Full charge alert on <100% -> 100% transition while charging
+            if (notifyBatteryFull && isCharging && pct >= 100 && hs.LastKnownPctForFullAlert > 0 && hs.LastKnownPctForFullAlert < 100)
+            {
+                try
+                {
+                    if (trayIcon != null)
+                    {
+                        trayIcon.ShowBalloonTip(
+                            5000,
+                            L("Şarj Tamamlandı", "Charge Complete"),
+                            string.Format(L("{0} şarjı %100 seviyesine ulaştı.", "{0} reached 100% charge."), displayName),
+                            System.Windows.Forms.ToolTipIcon.Info);
+                    }
+                }
+                catch { }
+            }
+            hs.LastKnownPctForFullAlert = pct;
+            hs.LastKnownChargingForFullAlert = isCharging;
+
+            int rearm = lowBatteryThreshold > 0 ? (lowBatteryThreshold + 10) : 20;
+            if (isCharging || pct > rearm)
+            {
+                hs.LastNotifiedTier = 0;
+                lowBatteryNotifiedKeys.Remove(key);
+                return;
+            }
+            if (!notifyLowBattery || lowBatteryThreshold <= 0 || pct > lowBatteryThreshold) return;
+
+            int tier = (pct <= 5) ? 5 : (pct <= 10 ? 10 : lowBatteryThreshold);
+            if (hs.LastNotifiedTier == 0 || tier < hs.LastNotifiedTier)
+            {
+                hs.LastNotifiedTier = tier;
+                lowBatteryNotifiedKeys.Add(key);
+                try
+                {
+                    if (trayIcon != null)
+                    {
+                        string pctFormatted = IsEn ? (pct + "%") : ("%" + pct);
+                        trayIcon.ShowBalloonTip(
+                            5000,
+                            tier <= 5 ? L("Kritik Pil Uyarısı", "Critical Battery Alert") : L("Düşük Pil Uyarısı", "Low Battery Alert"),
+                            string.Format(L("{0} şarjı {1} seviyesine düştü. Şarja takmanız önerilir.", "{0} battery dropped to {1}. Consider charging soon."), displayName, pctFormatted),
+                            System.Windows.Forms.ToolTipIcon.Warning);
+                    }
+                }
+                catch { }
             }
         }
 
@@ -13072,7 +15535,10 @@ namespace OpenWidget
             }
             if (!showTaskbarDevices)
             {
+                CloseTaskbarFlyout();
+                CloseTaskbarContextMenu();
                 if (cachedTaskbarOverlayHwnd != IntPtr.Zero) ShowWindow(cachedTaskbarOverlayHwnd, SW_HIDE);
+                if (cachedSecondaryTaskbarOverlayHwnd != IntPtr.Zero) ShowWindow(cachedSecondaryTaskbarOverlayHwnd, SW_HIDE);
                 return;
             }
             if (taskbarDevicesWindow == null) InitializeTaskbarDevicesOverlay();
@@ -13081,16 +15547,16 @@ namespace OpenWidget
             lastTaskbarOverlayX = int.MinValue;
             lastTaskbarOverlayY = int.MinValue;
             lastTaskbarOverlayW = int.MinValue;
+            lastSecondaryTaskbarOverlayX = int.MinValue;
             RefreshTaskbarDevicesOverlayUi();
-            Task.Run(() => PollWirelessDevicesAsync());
+            Task.Run(() => PollWirelessDevicesAsync(true));
         }
 
-        private void InitializeTaskbarDevicesOverlay()
+        private Window CreateTaskbarOverlayWindowBase(string title, out StackPanel panel)
         {
-            if (taskbarDevicesWindow != null) return;
-            taskbarDevicesWindow = new Window
+            Window w = new Window
             {
-                Title = "OpenWidget Taskbar Devices",
+                Title = title,
                 Width = 10,
                 Height = 40,
                 Left = -20000,
@@ -13105,22 +15571,26 @@ namespace OpenWidget
                 SnapsToDevicePixels = true,
                 FontFamily = new FontFamily("Segoe UI")
             };
-            TextOptions.SetTextFormattingMode(taskbarDevicesWindow, TextFormattingMode.Display);
-            TextOptions.SetTextRenderingMode(taskbarDevicesWindow, TextRenderingMode.ClearType);
+            TextOptions.SetTextFormattingMode(w, TextFormattingMode.Display);
+            TextOptions.SetTextRenderingMode(w, TextRenderingMode.ClearType);
 
-            Grid host = new Grid
-            {
-                Background = Brushes.Transparent,
-                VerticalAlignment = VerticalAlignment.Stretch
-            };
-            taskbarDevicesPanel = new StackPanel
+            Grid host = new Grid { Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Stretch };
+            panel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(4, 0, 4, 0)
             };
-            host.Children.Add(taskbarDevicesPanel);
-            taskbarDevicesWindow.Content = host;
+            host.Children.Add(panel);
+            w.Content = host;
+            return w;
+        }
+
+        private void InitializeTaskbarDevicesOverlay()
+        {
+            if (taskbarDevicesWindow != null) return;
+            cachedTaskbarThemeLight = IsWindowsTaskbarLightTheme();
+            taskbarDevicesWindow = CreateTaskbarOverlayWindowBase("OpenWidget Taskbar Devices", out taskbarDevicesPanel);
 
             taskbarDevicesWindow.Loaded += (s, e) =>
             {
@@ -13144,6 +15614,26 @@ namespace OpenWidget
             RefreshTaskbarDevicesOverlayUi();
         }
 
+        private void EnsureSecondaryTaskbarOverlayInitialized()
+        {
+            if (secondaryTaskbarDevicesWindow != null) return;
+            secondaryTaskbarDevicesWindow = CreateTaskbarOverlayWindowBase("OpenWidget Taskbar Devices 2", out secondaryTaskbarDevicesPanel);
+            secondaryTaskbarDevicesWindow.Loaded += (s, e) =>
+            {
+                IntPtr h = new WindowInteropHelper(secondaryTaskbarDevicesWindow).Handle;
+                cachedSecondaryTaskbarOverlayHwnd = h;
+                int exStyle = GetWindowLong(h, GWL_EXSTYLE);
+                SetWindowLong(h, GWL_EXSTYLE, exStyle | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
+                HwndSource src = HwndSource.FromHwnd(h);
+                if (src != null) src.AddHook(TaskbarOverlayWndProc);
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                lastSecondaryTaskbarOverlayW = int.MinValue;
+            };
+            secondaryTaskbarDevicesWindow.Show();
+            cachedSecondaryTaskbarOverlayHwnd = new WindowInteropHelper(secondaryTaskbarDevicesWindow).Handle;
+            if (cachedSecondaryTaskbarOverlayHwnd != IntPtr.Zero) ShowWindow(cachedSecondaryTaskbarOverlayHwnd, SW_HIDE);
+        }
+
         private bool IsWindowsTaskbarLightTheme()
         {
             try
@@ -13161,9 +15651,16 @@ namespace OpenWidget
             return false;
         }
 
-        private UIElement CreateTaskbarDeviceVectorIcon(string kind, Brush strokeBrush)
+        private UIElement CreateTaskbarDeviceVectorIcon(string kind, Brush strokeBrush, double size)
         {
-            Canvas c = new Canvas { Width = 15, Height = 15, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 5, 0) };
+            Canvas c = new Canvas { Width = size, Height = size, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            double scale = size / 15.0;
+            if (Math.Abs(scale - 1.0) > 0.01)
+            {
+                c.LayoutTransform = new ScaleTransform(scale, scale);
+                c.Width = 15;
+                c.Height = 15;
+            }
             Action<string> addStrokePath = (geom) =>
             {
                 System.Windows.Shapes.Path p = new System.Windows.Shapes.Path
@@ -13177,7 +15674,12 @@ namespace OpenWidget
                 };
                 c.Children.Add(p);
             };
-            if (kind == "Headset")
+            if (kind == "Earbuds")
+            {
+                addStrokePath("M 4.4,2.5 A 2.1,2.1 0 1 0 4.4,6.7 A 2.1,2.1 0 1 0 4.4,2.5 M 5.2,6.5 V 12.6");
+                addStrokePath("M 10.6,2.5 A 2.1,2.1 0 1 0 10.6,6.7 A 2.1,2.1 0 1 0 10.6,2.5 M 9.8,6.5 V 12.6");
+            }
+            else if (kind == "Headset")
             {
                 addStrokePath("M 2.5,8.5 V 7 A 5,5 0 0 1 12.5,7 V 8.5");
                 addStrokePath("M 2.2,8 H 4.2 A 1,1 0 0 1 5.2,9 V 12 A 1,1 0 0 1 4.2,13 H 2.7 A 1.2,1.2 0 0 1 1.5,11.8 V 9.2 A 1.2,1.2 0 0 1 2.2,8 Z");
@@ -13190,26 +15692,419 @@ namespace OpenWidget
             }
             else if (kind == "Keyboard")
             {
-                addStrokePath("M 1.6,4.2 H 13.4 A 1.1,1.1 0 0 1 14.5,5.3 V 10.4 A 1.1,1.1 0 0 1 13.4,11.5 H 1.6 A 1.1,1.1 0 0 1 0.5,10.4 V 5.3 A 1.1,1.1 0 0 1 1.6,4.2 Z");
-                addStrokePath("M 3.2,6.6 H 4.6 M 6.4,6.6 H 7.8 M 9.6,6.6 H 11.6 M 4.2,9.1 H 10.6");
+                addStrokePath("M 1.6,3.85 H 13.4 A 1.1,1.1 0 0 1 14.5,4.95 V 10.05 A 1.1,1.1 0 0 1 13.4,11.15 H 1.6 A 1.1,1.1 0 0 1 0.5,10.05 V 4.95 A 1.1,1.1 0 0 1 1.6,3.85 Z");
+                addStrokePath("M 3.2,6.25 H 4.6 M 6.4,6.25 H 7.8 M 9.6,6.25 H 11.6 M 4.2,8.75 H 10.6");
+            }
+            else if (kind == "Speaker")
+            {
+                addStrokePath("M 2.0,5.6 H 4.6 L 8.2,2.8 V 12.2 L 4.6,9.4 H 2.0 Z");
+                addStrokePath("M 10.6,5.0 A 3.4,3.4 0 0 1 10.6,10.0 M 12.4,3.4 A 5.6,5.6 0 0 1 12.4,11.6");
+            }
+            else if (kind == "Mic")
+            {
+                addStrokePath("M 7.5,2.0 A 2.1,2.1 0 0 1 9.6,4.1 V 7.5 A 2.1,2.1 0 0 1 5.4,7.5 V 4.1 A 2.1,2.1 0 0 1 7.5,2.0 Z");
+                addStrokePath("M 3.8,7.3 A 3.7,3.7 0 0 0 11.2,7.3 M 7.5,11.0 V 13.3 M 5.2,13.3 H 9.8");
+            }
+            else if (kind == "Phone")
+            {
+                addStrokePath("M 4.4,1.6 H 10.6 A 1.2,1.2 0 0 1 11.8,2.8 V 12.2 A 1.2,1.2 0 0 1 10.6,13.4 H 4.4 A 1.2,1.2 0 0 1 3.2,12.2 V 2.8 A 1.2,1.2 0 0 1 4.4,1.6 Z");
+                addStrokePath("M 6.5,11.6 H 8.5");
             }
             else
             {
-                addStrokePath("M 4.1,4.6 H 10.9 C 12.4,4.6 13.6,6.0 13.8,8.1 L 14.1,10.6 C 14.2,11.6 13.4,12.3 12.4,12.1 C 11.7,12.0 11.2,11.4 10.7,10.6 H 4.3 C 3.8,11.4 3.3,12.0 2.6,12.1 C 1.6,12.3 0.8,11.6 0.9,10.6 L 1.2,8.1 C 1.4,6.0 2.6,4.6 4.1,4.6 Z");
-                addStrokePath("M 3.7,7.6 H 5.5 M 4.6,6.7 V 8.5 M 9.7,7.1 H 10.1 M 11.0,8.1 H 11.4");
+                addStrokePath("M 4.1,3.75 H 10.9 C 12.4,3.75 13.6,5.15 13.8,7.25 L 14.1,9.75 C 14.2,10.75 13.4,11.45 12.4,11.25 C 11.7,11.15 11.2,10.55 10.7,9.75 H 4.3 C 3.8,10.55 3.3,11.15 2.6,11.25 C 1.6,11.45 0.8,10.75 0.9,9.75 L 1.2,7.25 C 1.4,5.15 2.6,3.75 4.1,3.75 Z");
+                addStrokePath("M 3.7,6.75 H 5.5 M 4.6,5.85 V 7.65 M 9.7,6.25 H 10.1 M 11.0,7.25 H 11.4");
             }
             return c;
+        }
+
+        private Geometry CreateRingArcGeometry(double cx, double cy, double r, int pct)
+        {
+            int clamped = Math.Max(0, Math.Min(100, pct));
+            if (clamped <= 0) return null;
+            if (clamped >= 100) return new EllipseGeometry(new Point(cx, cy), r, r);
+            double angleRad = (clamped / 100.0) * 2.0 * Math.PI;
+            Point start = new Point(cx, cy - r);
+            Point end = new Point(cx + r * Math.Sin(angleRad), cy - r * Math.Cos(angleRad));
+            StreamGeometry sg = new StreamGeometry();
+            using (StreamGeometryContext ctx = sg.Open())
+            {
+                ctx.BeginFigure(start, false, false);
+                ctx.ArcTo(end, new Size(r, r), 0, clamped > 50, SweepDirection.Clockwise, true, false);
+            }
+            sg.Freeze();
+            return sg;
+        }
+
+        private void BuildTaskbarPillsIntoPanel(StackPanel targetPanel, bool lightTheme, string style)
+        {
+            if (targetPanel == null) return;
+            targetPanel.Children.Clear();
+
+            Brush neutralFg = HexBrush(lightTheme ? "#1B1B1B" : "#F3F3F3");
+            Brush lowFg = taskbarBatteryColors ? HexBrush(lightTheme ? "#C42B1C" : "#FF5A5A") : neutralFg;
+            Brush chgFg = taskbarBatteryColors ? HexBrush(lightTheme ? "#15803D" : "#4ADE80") : neutralFg;
+            Brush hoverBg = HexBrush(lightTheme ? "#16000000" : "#1CFFFFFF");
+            Brush trackBg = HexBrush(lightTheme ? "#22000000" : "#2EFFFFFF");
+            Brush microTagBg = HexBrush(lightTheme ? "#D8FFFFFF" : "#D818181B");
+
+            for (int i = 0; i < latestTaskbarDevices.Count; i++)
+            {
+                TaskbarDeviceItem d = latestTaskbarDevices[i];
+                bool low = (d.HasBatteryPct && !d.IsCharging && lowBatteryThreshold > 0 && d.Pct > 0 && d.Pct <= lowBatteryThreshold);
+                Brush fg = (d.HasBatteryPct && d.IsCharging) ? chgFg : (low ? lowFg : neutralFg);
+
+                Border pill = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = HexBrush("#01000000"),
+                    Padding = style == "Ring" ? new Thickness(5, 3, 5, 3) : new Thickness(6, 3, 6, 3),
+                    Margin = new Thickness(i == 0 ? 0 : 2, 0, 0, 0),
+                    Opacity = d.IsAsleep ? 0.50 : 1.0,
+                    Cursor = Cursors.Hand
+                };
+                pill.MouseEnter += (s, e) =>
+                {
+                    if (isDraggingTaskbarPill) return;
+                    pill.Background = hoverBg;
+                    ScheduleTaskbarFlyoutOpen(d.IdKey, pill);
+                    ulong nowMs = GetTickCount64();
+                    if ((nowMs - lastHoverRefreshTick) > 3000UL)
+                    {
+                        lastHoverRefreshTick = nowMs;
+                        Task.Run(() => PollWirelessDevicesAsync(false));
+                    }
+                };
+                pill.MouseLeave += (s, e) =>
+                {
+                    if (isDraggingTaskbarPill) return;
+                    pill.Background = HexBrush("#01000000");
+                    ScheduleTaskbarFlyoutClose();
+                };
+                pill.MouseLeftButtonDown += (s, e) =>
+                {
+                    CloseTaskbarContextMenu();
+                    CloseTaskbarFlyout();
+                    isDraggingTaskbarPill = true;
+                    taskbarPillDragMoved = false;
+                    draggingTaskbarPill = pill;
+                    draggingTaskbarPanel = targetPanel;
+                    taskbarDragStartPanelX = e.GetPosition(targetPanel).X;
+                    int nPills = targetPanel.Children.Count;
+                    taskbarDragOrigIdx = targetPanel.Children.IndexOf(pill);
+                    taskbarDragTargetIdx = taskbarDragOrigIdx;
+                    taskbarDragSlotLefts = new double[nPills];
+                    taskbarDragSlotWidths = new double[nPills];
+                    double cursorLeft = 0;
+                    for (int k = 0; k < nPills; k++)
+                    {
+                        FrameworkElement fe = targetPanel.Children[k] as FrameworkElement;
+                        double fw = (fe != null && fe.ActualWidth > 1) ? fe.ActualWidth : 40.0;
+                        taskbarDragSlotLefts[k] = cursorLeft;
+                        taskbarDragSlotWidths[k] = fw;
+                        cursorLeft += fw + 2.0;
+                    }
+                    pill.CaptureMouse();
+                    e.Handled = true;
+                };
+                pill.MouseMove += (s, e) =>
+                {
+                    if (!isDraggingTaskbarPill || draggingTaskbarPill != pill || draggingTaskbarPanel != targetPanel || latestTaskbarDevices.Count < 2) return;
+                    double curX = e.GetPosition(targetPanel).X;
+                    double dx = curX - taskbarDragStartPanelX;
+                    if (!taskbarPillDragMoved)
+                    {
+                        if (Math.Abs(dx) < 6.0) return;
+                        taskbarPillDragMoved = true;
+                        CloseTaskbarFlyout();
+                        pill.Opacity = 0.80;
+                        pill.Background = hoverBg;
+                        Panel.SetZIndex(pill, 100);
+                        pill.Cursor = Cursors.SizeWE;
+                    }
+                    if (taskbarDragSlotLefts == null || taskbarDragSlotWidths == null || taskbarDragOrigIdx < 0 || taskbarDragOrigIdx >= targetPanel.Children.Count) return;
+
+                    int nPills = targetPanel.Children.Count;
+                    double totalW = taskbarDragSlotLefts[nPills - 1] + taskbarDragSlotWidths[nPills - 1];
+                    double wDrag = taskbarDragSlotWidths[taskbarDragOrigIdx];
+                    double minDx = -taskbarDragSlotLefts[taskbarDragOrigIdx];
+                    double maxDx = totalW - (taskbarDragSlotLefts[taskbarDragOrigIdx] + wDrag);
+                    double clampedDx = Math.Max(minDx, Math.Min(maxDx, dx));
+                    pill.RenderTransform = new TranslateTransform(clampedDx, 0);
+
+                    int newTarget = taskbarDragOrigIdx;
+                    if (dx < 0)
+                    {
+                        for (int k = taskbarDragOrigIdx - 1; k >= 0; k--)
+                        {
+                            double threshold = taskbarDragSlotLefts[k] + (taskbarDragSlotWidths[k] * 0.55);
+                            if (curX < threshold) newTarget = k;
+                            else break;
+                        }
+                    }
+                    else if (dx > 0)
+                    {
+                        for (int k = taskbarDragOrigIdx + 1; k < nPills; k++)
+                        {
+                            double threshold = taskbarDragSlotLefts[k] + (taskbarDragSlotWidths[k] * 0.45);
+                            if (curX > threshold) newTarget = k;
+                            else break;
+                        }
+                    }
+                    taskbarDragTargetIdx = newTarget;
+
+                    for (int k = 0; k < nPills; k++)
+                    {
+                        if (k == taskbarDragOrigIdx) continue;
+                        UIElement childEl = targetPanel.Children[k];
+                        double shiftX = 0;
+                        if (newTarget < taskbarDragOrigIdx && k >= newTarget && k < taskbarDragOrigIdx) shiftX = wDrag + 2.0;
+                        else if (newTarget > taskbarDragOrigIdx && k > taskbarDragOrigIdx && k <= newTarget) shiftX = -(wDrag + 2.0);
+                        childEl.RenderTransform = (Math.Abs(shiftX) > 0.1) ? new TranslateTransform(shiftX, 0) : null;
+                    }
+                };
+                Action<bool> finishDrag = (commitClick) =>
+                {
+                    if (!isDraggingTaskbarPill || draggingTaskbarPill != pill) return;
+                    bool didDrag = taskbarPillDragMoved;
+                    int fromIdx = taskbarDragOrigIdx;
+                    int toIdx = taskbarDragTargetIdx;
+                    isDraggingTaskbarPill = false;
+                    taskbarPillDragMoved = false;
+                    draggingTaskbarPill = null;
+                    draggingTaskbarPanel = null;
+                    taskbarDragOrigIdx = -1;
+                    taskbarDragTargetIdx = -1;
+                    taskbarDragSlotLefts = null;
+                    taskbarDragSlotWidths = null;
+
+                    for (int k = 0; k < targetPanel.Children.Count; k++) targetPanel.Children[k].RenderTransform = null;
+                    Panel.SetZIndex(pill, 0);
+                    pill.Cursor = Cursors.Hand;
+                    pill.Opacity = d.IsAsleep ? 0.50 : 1.0;
+                    pill.Background = pill.IsMouseOver ? hoverBg : HexBrush("#01000000");
+                    if (pill.IsMouseCaptured) pill.ReleaseMouseCapture();
+
+                    if (didDrag)
+                    {
+                        if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx && fromIdx < latestTaskbarDevices.Count && toIdx < latestTaskbarDevices.Count)
+                        {
+                            TaskbarDeviceItem moved = latestTaskbarDevices[fromIdx];
+                            latestTaskbarDevices.RemoveAt(fromIdx);
+                            latestTaskbarDevices.Insert(toIdx, moved);
+                            taskbarDeviceOrder.Clear();
+                            for (int k = 0; k < latestTaskbarDevices.Count; k++) taskbarDeviceOrder.Add(latestTaskbarDevices[k].IdKey);
+                            SaveSettings();
+                            lastTaskbarDevicesSignature = "";
+                            RefreshTaskbarDevicesOverlayUi();
+                        }
+                    }
+                    else if (commitClick)
+                    {
+                        Task.Run(() => PollWirelessDevicesAsync(true));
+                        ShowToast(L("🔋 Cihaz şarjları yenileniyor...", "🔋 Refreshing device batteries..."));
+                    }
+                };
+                pill.MouseLeftButtonUp += (s, e) => { finishDrag(true); e.Handled = true; };
+                pill.LostMouseCapture += (s, e) => { finishDrag(false); };
+                pill.MouseRightButtonUp += (s, e) =>
+                {
+                    if (isDraggingTaskbarPill) return;
+                    CloseTaskbarFlyout();
+                    ShowTaskbarDeviceContextMenu(d, pill);
+                    e.Handled = true;
+                };
+
+                Grid iconBox = new Grid { VerticalAlignment = VerticalAlignment.Center };
+                if (style == "Ring")
+                {
+                    Grid ringGrid = new Grid { Width = 24, Height = 24, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                    Canvas ringCanvas = new Canvas { Width = 24, Height = 24, IsHitTestVisible = false };
+                    ringCanvas.Children.Add(new System.Windows.Shapes.Path
+                    {
+                        Data = new EllipseGeometry(new Point(12.0, 12.0), 9.6, 9.6),
+                        Stroke = trackBg,
+                        StrokeThickness = 2.0
+                    });
+
+                    if (d.HasBatteryPct)
+                    {
+                        Geometry arcGeom = CreateRingArcGeometry(12.0, 12.0, 9.6, d.Pct);
+                        if (arcGeom != null)
+                        {
+                            ringCanvas.Children.Add(new System.Windows.Shapes.Path
+                            {
+                                Data = arcGeom,
+                                Stroke = fg,
+                                StrokeThickness = 2.0,
+                                StrokeStartLineCap = PenLineCap.Round,
+                                StrokeEndLineCap = PenLineCap.Round
+                            });
+                        }
+                    }
+                    else
+                    {
+                        ringCanvas.Children.Add(new System.Windows.Shapes.Path
+                        {
+                            Data = new EllipseGeometry(new Point(12.0, 12.0), 9.6, 9.6),
+                            Stroke = fg,
+                            StrokeThickness = 1.6,
+                            StrokeDashArray = new DoubleCollection(new double[] { 2.0, 2.2 }),
+                            Opacity = 0.65
+                        });
+                    }
+                    ringGrid.Children.Add(ringCanvas);
+                    UIElement innerIcon = CreateTaskbarDeviceVectorIcon(d.Kind, fg, 11.0);
+                    ringGrid.Children.Add(innerIcon);
+                    iconBox.Children.Add(ringGrid);
+                }
+                else
+                {
+                    iconBox.Margin = d.HasBatteryPct ? new Thickness(0, 0, 5, 0) : new Thickness(0);
+                    iconBox.Children.Add(CreateTaskbarDeviceVectorIcon(d.Kind, fg, 15.0));
+                    if (!d.HasBatteryPct && showUnknownBatteryDot)
+                    {
+                        iconBox.Children.Add(new Ellipse
+                        {
+                            Width = 4.5,
+                            Height = 4.5,
+                            Fill = taskbarBatteryColors ? chgFg : neutralFg,
+                            HorizontalAlignment = HorizontalAlignment.Right,
+                            VerticalAlignment = VerticalAlignment.Bottom,
+                            Margin = new Thickness(0, 0, -1, -1)
+                        });
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(d.MicroTag))
+                {
+                    Border mb = new Border
+                    {
+                        Background = microTagBg,
+                        CornerRadius = new CornerRadius(2),
+                        Padding = new Thickness(2, 0, 2, 0),
+                        HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Bottom,
+                        Margin = new Thickness(0, 0, -2, -2)
+                    };
+                    mb.Child = new TextBlock
+                    {
+                        Text = d.MicroTag,
+                        FontSize = 7.2,
+                        FontWeight = FontWeights.Bold,
+                        Foreground = fg
+                    };
+                    iconBox.Children.Add(mb);
+                }
+
+                if (style == "Ring")
+                {
+                    if (d.HasBatteryPct && d.IsCharging)
+                    {
+                        StackPanel ringRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                        ringRow.Children.Add(iconBox);
+                        ringRow.Children.Add(new TextBlock
+                        {
+                            Text = d.IsFull ? "✓" : "⚡",
+                            FontSize = 9.5,
+                            FontWeight = FontWeights.Bold,
+                            Foreground = fg,
+                            Margin = new Thickness(1, 0, 0, 0),
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                        pill.Child = ringRow;
+                    }
+                    else
+                    {
+                        pill.Child = iconBox;
+                    }
+                }
+                else if (!d.HasBatteryPct)
+                {
+                    pill.Child = iconBox;
+                }
+                else
+                {
+                    StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    row.Children.Add(iconBox);
+
+                    StackPanel textCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    StackPanel pctLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    pctLine.Children.Add(new TextBlock
+                    {
+                        Text = IsEn ? (d.Pct + "%") : ("%" + d.Pct),
+                        Foreground = fg,
+                        FontSize = 12.0,
+                        FontWeight = FontWeights.Normal,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    if (d.IsCharging)
+                    {
+                        pctLine.Children.Add(new TextBlock
+                        {
+                            Text = d.IsFull ? " ✓" : " ⚡",
+                            Foreground = fg,
+                            FontSize = 9.5,
+                            FontWeight = FontWeights.Bold,
+                            VerticalAlignment = VerticalAlignment.Center
+                        });
+                    }
+                    textCol.Children.Add(pctLine);
+
+                    if (style == "Standard")
+                    {
+                        double barTotalW = 24.0;
+                        double fillW = Math.Max(2.0, (barTotalW * d.Pct) / 100.0);
+                        Border barTrack = new Border
+                        {
+                            Width = barTotalW,
+                            Height = 2.2,
+                            CornerRadius = new CornerRadius(1.1),
+                            Background = trackBg,
+                            Margin = new Thickness(0, 1.5, 0, 0),
+                            HorizontalAlignment = HorizontalAlignment.Left
+                        };
+                        barTrack.Child = new Border
+                        {
+                            Width = fillW,
+                            Height = 2.2,
+                            CornerRadius = new CornerRadius(1.1),
+                            Background = fg,
+                            HorizontalAlignment = HorizontalAlignment.Left
+                        };
+                        textCol.Children.Add(barTrack);
+                    }
+                    row.Children.Add(textCol);
+                    pill.Child = row;
+                }
+
+                targetPanel.Children.Add(pill);
+            }
         }
 
         private void RefreshTaskbarDevicesOverlayUi()
         {
             if (taskbarDevicesWindow == null || taskbarDevicesPanel == null) return;
-            bool lightTheme = IsWindowsTaskbarLightTheme();
+            if (isDraggingTaskbarPill) return;
+            bool lightTheme = cachedTaskbarThemeLight;
             StringBuilder sigSb = new StringBuilder();
-            sigSb.Append(lightTheme ? "L|" : "D|").Append(appLanguage).Append('|');
+            sigSb.Append(lightTheme ? "L|" : "D|")
+                 .Append(IsEn ? "E|" : "T|")
+                 .Append(taskbarBatteryColors ? "C1|" : "C0|")
+                 .Append(taskbarBatteryStyle).Append('|')
+                 .Append(secondaryTaskbarBatteryStyle).Append('|')
+                 .Append(lowBatteryThreshold).Append('|')
+                 .Append(showTaskbarOnSecondary ? "S1|" : "S0|")
+                 .Append(showUnknownBatteryDevices ? "U1|" : "U0|")
+                 .Append(showUnknownBatteryDot ? "D1|" : "D0|");
             for (int i = 0; i < latestTaskbarDevices.Count; i++)
             {
-                sigSb.Append(latestTaskbarDevices[i].Kind).Append(':').Append(latestTaskbarDevices[i].Pct).Append(latestTaskbarDevices[i].IsCharging ? ":C:" : ":").Append(latestTaskbarDevices[i].Detail).Append('|');
+                TaskbarDeviceItem d = latestTaskbarDevices[i];
+                sigSb.Append(d.IdKey).Append(':').Append(d.Name).Append(':').Append(d.Kind).Append(':')
+                     .Append(d.HasBatteryPct ? 'B' : 'U').Append(':')
+                     .Append(d.Pct).Append(':').Append(d.IsCharging ? 'C' : 'N').Append(':')
+                     .Append(d.IsAsleep ? 'S' : 'W').Append(':').Append(d.IsFull ? 'F' : 'P').Append(':')
+                     .Append(d.MicroTag).Append('|');
             }
             string sig = sigSb.ToString();
             if (string.Equals(sig, lastTaskbarDevicesSignature, StringComparison.Ordinal))
@@ -13219,166 +16114,929 @@ namespace OpenWidget
             }
             lastTaskbarDevicesSignature = sig;
 
-            taskbarDevicesPanel.Children.Clear();
-            Brush normalFg = HexBrush(lightTheme ? "#1B1B1B" : "#F3F3F3");
-            Brush chargingFg = HexBrush(lightTheme ? "#15803D" : "#4ADE80");
-            Brush lowFg = HexBrush(lightTheme ? "#C42B1C" : "#FF5A5A");
-            Brush hoverBg = HexBrush(lightTheme ? "#16000000" : "#1CFFFFFF");
+            BuildTaskbarPillsIntoPanel(taskbarDevicesPanel, lightTheme, taskbarBatteryStyle);
+            taskbarDevicesPanel.Measure(new Size(double.PositiveInfinity, 48));
+            cachedTaskbarDesiredDipW = Math.Max(28.0, Math.Ceiling(taskbarDevicesPanel.DesiredSize.Width + 6.0));
 
-            for (int i = 0; i < latestTaskbarDevices.Count; i++)
+            if (showTaskbarOnSecondary && System.Windows.Forms.Screen.AllScreens.Length > 1)
             {
-                TaskbarDeviceItem d = latestTaskbarDevices[i];
-                Brush fg = d.IsCharging ? chargingFg : (d.Pct <= 10 ? lowFg : normalFg);
-
-                Border pill = new Border
+                EnsureSecondaryTaskbarOverlayInitialized();
+                if (secondaryTaskbarDevicesPanel != null)
                 {
-                    CornerRadius = new CornerRadius(5),
-                    Background = HexBrush("#01000000"),
-                    Padding = new Thickness(7, 4, 7, 4),
-                    Margin = new Thickness(i == 0 ? 0 : 2, 0, 0, 0),
-                    Cursor = Cursors.Hand,
-                    ToolTip = string.Format("{0}\n{1}% • {2}\n{3}", d.Name, d.Pct, d.Detail, L("(Yenile: Sol tık • Ayarlar: Sağ tık)", "(Refresh: Left click • Settings: Right click)"))
-                };
-                pill.MouseEnter += (s, e) => pill.Background = hoverBg;
-                pill.MouseLeave += (s, e) => pill.Background = HexBrush("#01000000");
-                pill.MouseLeftButtonDown += (s, e) =>
-                {
-                    Task.Run(() => PollWirelessDevicesAsync());
-                    ShowToast(L("🔋 Cihaz şarjları yenileniyor...", "🔋 Refreshing wireless device batteries..."));
-                    e.Handled = true;
-                };
-                pill.MouseRightButtonUp += (s, e) =>
-                {
-                    OpenSettingsWindow();
-                    e.Handled = true;
-                };
-
-                StackPanel sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                sp.Children.Add(CreateTaskbarDeviceVectorIcon(d.Kind, fg));
-                sp.Children.Add(new TextBlock
-                {
-                    Text = d.Pct + "%",
-                    Foreground = fg,
-                    FontSize = 12.2,
-                    FontWeight = FontWeights.Normal,
-                    VerticalAlignment = VerticalAlignment.Center
-                });
-                pill.Child = sp;
-                taskbarDevicesPanel.Children.Add(pill);
+                    BuildTaskbarPillsIntoPanel(secondaryTaskbarDevicesPanel, lightTheme, secondaryTaskbarBatteryStyle);
+                    secondaryTaskbarDevicesPanel.Measure(new Size(double.PositiveInfinity, 48));
+                    cachedSecondaryTaskbarDesiredDipW = Math.Max(28.0, Math.Ceiling(secondaryTaskbarDevicesPanel.DesiredSize.Width + 6.0));
+                }
             }
 
-            taskbarDevicesPanel.Measure(new Size(double.PositiveInfinity, 48));
             lastTaskbarOverlayX = int.MinValue;
+            lastSecondaryTaskbarOverlayX = int.MinValue;
             UpdateTaskbarDevicesOverlayState();
         }
 
-        private bool IsForegroundFullscreenOnPrimary(IntPtr fg, IntPtr shellTray)
+        private void ScheduleTaskbarFlyoutOpen(string idKey, FrameworkElement pillEl)
         {
-            if (fg == IntPtr.Zero || fg == shellTray || fg == cachedMainHwnd || fg == cachedCalHwnd || fg == cachedTimerHwnd || fg == cachedTaskbarOverlayHwnd)
-                return false;
-            if (!IsWindowVisible(fg)) return false;
+            if (string.IsNullOrEmpty(idKey) || pillEl == null) return;
+            pendingFlyoutDeviceKey = idKey;
+            if (taskbarFlyoutCloseTimer != null) taskbarFlyoutCloseTimer.Stop();
 
-            fgClassBuilder.Length = 0;
-            GetClassName(fg, fgClassBuilder, 64);
-            string cls = fgClassBuilder.ToString();
-            if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
-                cls == "NotifyIconOverflowWindow" || cls == "TopLevelWindowForOverflowXamlIsland")
-                return false;
-
-            MonitorDdcNative.RECT r;
-            if (!GetWindowRect(fg, out r)) return false;
-            var pBounds = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
-            return r.left <= pBounds.Left + 2 && r.top <= pBounds.Top + 2 &&
-                   r.right >= pBounds.Right - 2 && r.bottom >= pBounds.Bottom - 2;
+            if (taskbarFlyoutWindow != null && taskbarFlyoutWindow.IsVisible)
+            {
+                ShowTaskbarFlyoutForDevice(idKey, pillEl);
+                return;
+            }
+            if (taskbarFlyoutOpenTimer == null)
+            {
+                taskbarFlyoutOpenTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(360) };
+            }
+            taskbarFlyoutOpenTimer.Stop();
+            EventHandler handler = null;
+            handler = (s, e) =>
+            {
+                taskbarFlyoutOpenTimer.Stop();
+                taskbarFlyoutOpenTimer.Tick -= handler;
+                if (pendingFlyoutDeviceKey == idKey && pillEl.IsMouseOver)
+                {
+                    ShowTaskbarFlyoutForDevice(idKey, pillEl);
+                }
+            };
+            taskbarFlyoutOpenTimer.Tick += handler;
+            taskbarFlyoutOpenTimer.Start();
         }
 
-        private void UpdateTaskbarDevicesOverlayState()
+        private void ScheduleTaskbarFlyoutClose()
         {
-            if (taskbarDevicesWindow == null) return;
-            IntPtr h = cachedTaskbarOverlayHwnd != IntPtr.Zero ? cachedTaskbarOverlayHwnd : new WindowInteropHelper(taskbarDevicesWindow).Handle;
+            if (taskbarFlyoutOpenTimer != null) taskbarFlyoutOpenTimer.Stop();
+            pendingFlyoutDeviceKey = "";
+            if (taskbarFlyoutWindow == null || !taskbarFlyoutWindow.IsVisible) return;
+            if (taskbarFlyoutCloseTimer == null)
+            {
+                taskbarFlyoutCloseTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+                taskbarFlyoutCloseTimer.Tick += (s, e) =>
+                {
+                    taskbarFlyoutCloseTimer.Stop();
+                    if (taskbarFlyoutWindow != null && !taskbarFlyoutWindow.IsMouseOver && string.IsNullOrEmpty(pendingFlyoutDeviceKey))
+                    {
+                        CloseTaskbarFlyout();
+                    }
+                };
+            }
+            taskbarFlyoutCloseTimer.Stop();
+            taskbarFlyoutCloseTimer.Start();
+        }
+
+        private void CloseTaskbarFlyout()
+        {
+            activeFlyoutDeviceKey = "";
+            if (taskbarFlyoutOpenTimer != null) taskbarFlyoutOpenTimer.Stop();
+            if (taskbarFlyoutCloseTimer != null) taskbarFlyoutCloseTimer.Stop();
+            if (taskbarFlyoutWindow != null && taskbarFlyoutWindow.IsVisible) taskbarFlyoutWindow.Hide();
+        }
+
+        private void UpdateActiveFlyoutIfOpen()
+        {
+            if (taskbarFlyoutWindow != null && taskbarFlyoutWindow.IsVisible && !string.IsNullOrEmpty(activeFlyoutDeviceKey))
+            {
+                PopulateTaskbarFlyoutContent(activeFlyoutDeviceKey);
+            }
+        }
+
+        private void PopulateTaskbarFlyoutContent(string idKey)
+        {
+            if (taskbarFlyoutWindow == null) return;
+            TaskbarDeviceItem d = null;
+            for (int i = 0; i < latestTaskbarDevices.Count; i++)
+            {
+                if (latestTaskbarDevices[i].IdKey == idKey) { d = latestTaskbarDevices[i]; break; }
+            }
+            if (d == null) { CloseTaskbarFlyout(); return; }
+
+            Brush statusBrush = GetWirelessStatusBrush(d.HasBatteryPct ? d.Pct : -1, d.HasBatteryPct && d.IsCharging);
+            Border card = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(14, 12, 14, 12),
+                Width = 256
+            };
+            Program.BindRes(card, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
+
+            StackPanel root = new StackPanel();
+
+            // Header: Icon + Name + Connection badge
+            Grid hdr = new Grid();
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            hdr.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            Border icoWrap = new Border
+            {
+                Width = 28,
+                Height = 28,
+                CornerRadius = new CornerRadius(8),
+                Margin = new Thickness(0, 0, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Program.BindRes(icoWrap, Border.BackgroundProperty, "SetCardBg");
+            UIElement vec = CreateTaskbarDeviceVectorIcon(d.Kind, statusBrush, 16.0);
+            icoWrap.Child = new Viewbox { Width = 16, Height = 16, Child = vec };
+            Grid.SetColumn(icoWrap, 0);
+            hdr.Children.Add(icoWrap);
+
+            StackPanel titleCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            titleCol.Children.Add(Program.BindRes(new TextBlock
+            {
+                Text = d.Name,
+                FontSize = 12.2,
+                FontWeight = FontWeights.Bold,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            titleCol.Children.Add(Program.BindRes(new TextBlock
+            {
+                Text = d.Detail,
+                FontSize = 9.8,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            }, TextBlock.ForegroundProperty, "SetMutedFg"));
+            Grid.SetColumn(titleCol, 1);
+            hdr.Children.Add(titleCol);
+
+            Border viaBadge = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 2, 6, 2),
+                VerticalAlignment = VerticalAlignment.Top
+            };
+            Program.BindRes(viaBadge, Border.BackgroundProperty, "SetBtnBg");
+            viaBadge.Child = Program.BindRes(new TextBlock
+            {
+                Text = d.Via ?? "2.4 GHz",
+                FontSize = 9.2,
+                FontWeight = FontWeights.SemiBold
+            }, TextBlock.ForegroundProperty, "AppTextSecondary");
+            Grid.SetColumn(viaBadge, 2);
+            hdr.Children.Add(viaBadge);
+            root.Children.Add(hdr);
+
+            // Big % + Status
+            Grid pctRow = new Grid { Margin = new Thickness(0, 10, 0, 6) };
+            pctRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            pctRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            pctRow.Children.Add(new TextBlock
+            {
+                Text = d.HasBatteryPct ? (IsEn ? (d.Pct + "%") : ("%" + d.Pct)) : L("Bağlı", "Connected"),
+                FontSize = d.HasBatteryPct ? 24 : 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = statusBrush,
+                VerticalAlignment = VerticalAlignment.Bottom
+            });
+
+            StackPanel metaCol = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom };
+            string stateLabel = !d.HasBatteryPct
+                ? L("Aktif · Pil verisi yok", "Active · No battery data")
+                : (d.IsAsleep
+                    ? L("🌙 Uykuda (Son Bilinen)", "🌙 Asleep (Last Known)")
+                    : (d.IsFull
+                        ? L("✓ Tam Dolu", "✓ Full")
+                        : (d.IsCharging
+                            ? L("⚡ Şarj Oluyor", "⚡ Charging")
+                            : (lowBatteryThreshold > 0 && d.Pct <= lowBatteryThreshold
+                                ? L("⚠ Düşük Pil", "⚠ Low Battery")
+                                : L("Aktif", "Active")))));
+            TextBlock stateTxt = new TextBlock
+            {
+                Text = stateLabel,
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = statusBrush,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            metaCol.Children.Add(stateTxt);
+            string subMeta = d.FreshnessText;
+            if (!string.IsNullOrEmpty(d.EstimateText)) subMeta += " · " + d.EstimateText;
+            metaCol.Children.Add(Program.BindRes(new TextBlock
+            {
+                Text = subMeta,
+                FontSize = 9.5,
+                HorizontalAlignment = HorizontalAlignment.Right
+            }, TextBlock.ForegroundProperty, "SetMutedFg"));
+            Grid.SetColumn(metaCol, 1);
+            pctRow.Children.Add(metaCol);
+            root.Children.Add(pctRow);
+
+            // Pill Progress Bar (NO ORANGE — follows statusBrush)
+            if (d.HasBatteryPct)
+            {
+                Border barBg = Program.BindRes(new Border { Height = 6, CornerRadius = new CornerRadius(3) }, Border.BackgroundProperty, "AppTrackBg");
+                barBg.Child = new Border
+                {
+                    Height = 6,
+                    CornerRadius = new CornerRadius(3),
+                    Background = statusBrush,
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Width = Math.Max(6, (226.0 * d.Pct) / 100.0)
+                };
+                root.Children.Add(barBg);
+            }
+
+            // Earbuds L/R/Case breakdown if present
+            if (d.LeftPct >= 0 || d.RightPct >= 0 || d.CasePct >= 0)
+            {
+                string lTxt = d.LeftPct >= 0 ? (IsEn ? (d.LeftPct + "%") : ("%" + d.LeftPct)) : "-";
+                string rTxt = d.RightPct >= 0 ? (IsEn ? (d.RightPct + "%") : ("%" + d.RightPct)) : "-";
+                string budsText = string.Format(L("Sol: {0}  ·  Sağ: {1}", "L: {0}  ·  R: {1}"), lTxt, rTxt);
+                if (d.CasePct >= 0)
+                {
+                    string cTxt = IsEn ? (d.CasePct + "%") : ("%" + d.CasePct);
+                    budsText += L("  ·  Kutu: ", "  ·  Case: ") + cTxt;
+                }
+                Border budsBox = Program.BindRes(new Border
+                {
+                    CornerRadius = new CornerRadius(7),
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Margin = new Thickness(0, 8, 0, 0)
+                }, Border.BackgroundProperty, "SetCardBg");
+                budsBox.Child = Program.BindRes(new TextBlock
+                {
+                    Text = budsText,
+                    FontSize = 10.2,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center
+                }, TextBlock.ForegroundProperty, "AppTextPrimary");
+                root.Children.Add(budsBox);
+            }
+
+            // Hint footer
+            root.Children.Add(Program.BindRes(new TextBlock
+            {
+                Text = L("Sol tık: Yenile  ·  Sürükle: Sırala  ·  Sağ tık: Menü", "Click: Refresh  ·  Drag: Reorder  ·  Right-click: Menu"),
+                FontSize = 9.2,
+                Margin = new Thickness(0, 8, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Center
+            }, TextBlock.ForegroundProperty, "SetMutedFg"));
+
+            card.Child = root;
+            taskbarFlyoutWindow.Content = card;
+        }
+
+        private void ShowTaskbarFlyoutForDevice(string idKey, FrameworkElement pillEl)
+        {
+            if (pillEl == null) return;
+            activeFlyoutDeviceKey = idKey;
+            if (taskbarFlyoutWindow == null)
+            {
+                taskbarFlyoutWindow = new Window
+                {
+                    WindowStyle = WindowStyle.None,
+                    AllowsTransparency = true,
+                    Background = Brushes.Transparent,
+                    SizeToContent = SizeToContent.WidthAndHeight,
+                    ResizeMode = ResizeMode.NoResize,
+                    ShowInTaskbar = false,
+                    Topmost = true,
+                    FontFamily = new FontFamily("Segoe UI")
+                };
+                taskbarFlyoutWindow.MouseEnter += (s, e) => { if (taskbarFlyoutCloseTimer != null) taskbarFlyoutCloseTimer.Stop(); };
+                taskbarFlyoutWindow.MouseLeave += (s, e) => ScheduleTaskbarFlyoutClose();
+                taskbarFlyoutWindow.Loaded += (s, e) =>
+                {
+                    IntPtr fh = new WindowInteropHelper(taskbarFlyoutWindow).Handle;
+                    int ex = GetWindowLong(fh, GWL_EXSTYLE);
+                    SetWindowLong(fh, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
+                    HwndSource fsrc = HwndSource.FromHwnd(fh);
+                    if (fsrc != null) fsrc.AddHook(TaskbarOverlayWndProc);
+                };
+            }
+
+            PopulateTaskbarFlyoutContent(idKey);
+            Window ownerWin = Window.GetWindow(pillEl);
+            if (ownerWin == null) return;
+            Point ptScreen = pillEl.PointToScreen(new Point(pillEl.ActualWidth / 2.0, 0));
+            PresentationSource pSrc = PresentationSource.FromVisual(ownerWin);
+            double sx = 1.0, sy = 1.0;
+            if (pSrc != null && pSrc.CompositionTarget != null)
+            {
+                sx = pSrc.CompositionTarget.TransformToDevice.M11;
+                sy = pSrc.CompositionTarget.TransformToDevice.M22;
+            }
+            if (sx <= 0.1) sx = 1.0;
+            if (sy <= 0.1) sy = 1.0;
+
+            FrameworkElement flyoutCard = taskbarFlyoutWindow.Content as FrameworkElement;
+            if (flyoutCard != null) flyoutCard.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double estFw = (flyoutCard != null && flyoutCard.DesiredSize.Width > 20) ? flyoutCard.DesiredSize.Width : 256;
+            double estFh = (flyoutCard != null && flyoutCard.DesiredSize.Height > 20) ? flyoutCard.DesiredSize.Height : 140;
+
+            System.Windows.Forms.Screen scr = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)ptScreen.X, (int)ptScreen.Y));
+            IntPtr ownerHwnd = new WindowInteropHelper(ownerWin).Handle;
+            MonitorDdcNative.RECT barRect;
+            if (ownerHwnd == IntPtr.Zero || !GetWindowRect(ownerHwnd, out barRect))
+            {
+                Point bt = ownerWin.PointToScreen(new Point(0, 0));
+                barRect = new MonitorDdcNative.RECT { left = (int)bt.X, top = (int)bt.Y, right = (int)bt.X + 100, bottom = (int)(bt.Y + 40 * sy) };
+            }
+
+            Action<double, double> positionFlyout = (wDip, hDip) =>
+            {
+                IntPtr fh = new WindowInteropHelper(taskbarFlyoutWindow).Handle;
+                double msx = sx, msy = sy;
+                if (fh != IntPtr.Zero)
+                {
+                    HwndSource fSrc = HwndSource.FromHwnd(fh);
+                    if (fSrc != null && fSrc.CompositionTarget != null)
+                    {
+                        msx = fSrc.CompositionTarget.TransformToDevice.M11;
+                        msy = fSrc.CompositionTarget.TransformToDevice.M22;
+                    }
+                }
+                if (msx <= 0.1) msx = 1.0;
+                if (msy <= 0.1) msy = 1.0;
+
+                int wPx = (int)Math.Ceiling(wDip * msx);
+                int hPx = (int)Math.Ceiling(hDip * msy);
+                int pxLeft = (int)Math.Round(ptScreen.X - (wPx / 2.0));
+                if (pxLeft + wPx > scr.WorkingArea.Right - 8) pxLeft = scr.WorkingArea.Right - wPx - 8;
+                if (pxLeft < scr.WorkingArea.Left + 8) pxLeft = scr.WorkingArea.Left + 8;
+
+                int pxTop = barRect.top - hPx - 8;
+                if (pxTop < scr.WorkingArea.Top + 8) pxTop = barRect.bottom + 8;
+                if (pxTop + hPx > scr.WorkingArea.Bottom - 8) pxTop = scr.WorkingArea.Bottom - hPx - 8;
+                if (pxTop < scr.WorkingArea.Top + 8) pxTop = scr.WorkingArea.Top + 8;
+
+                taskbarFlyoutWindow.Left = pxLeft / msx;
+                taskbarFlyoutWindow.Top = pxTop / msy;
+                if (fh != IntPtr.Zero) SetWindowPos(fh, HWND_TOPMOST, pxLeft, pxTop, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            };
+
+            positionFlyout(estFw, estFh);
+            if (!taskbarFlyoutWindow.IsVisible) taskbarFlyoutWindow.Show();
+            taskbarFlyoutWindow.UpdateLayout();
+            double actFw = taskbarFlyoutWindow.ActualWidth > 20 ? taskbarFlyoutWindow.ActualWidth : estFw;
+            double actFh = taskbarFlyoutWindow.ActualHeight > 20 ? taskbarFlyoutWindow.ActualHeight : estFh;
+            positionFlyout(actFw, actFh);
+        }
+
+        private void CloseTaskbarContextMenu()
+        {
+            if (taskbarContextMenuWindow != null)
+            {
+                try { taskbarContextMenuWindow.Close(); } catch { }
+                taskbarContextMenuWindow = null;
+            }
+        }
+
+        private void ShowRenameWirelessDeviceDialog(string idKey, string currentName, string originalName)
+        {
+            Window dlg = new Window
+            {
+                Title = L("Cihazı Yeniden Adlandır", "Rename Device"),
+                Width = 310,
+                SizeToContent = SizeToContent.Height,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                Topmost = true,
+                ShowInTaskbar = false,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            Program.TryApplyWindowIcon(dlg);
+            Border outer = Program.BindRes(new Border { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1.3), Padding = new Thickness(16, 14, 16, 14) }, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(outer, Border.BorderBrushProperty, "SetAccentBorder");
+
+            StackPanel st = new StackPanel();
+            st.Children.Add(Program.BindRes(new TextBlock { Text = L("✏ Cihaz Adını Düzenle", "✏ Rename Device"), FontSize = 12.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+            st.Children.Add(Program.BindRes(new TextBlock { Text = L("Orijinal: ", "Original: ") + originalName, FontSize = 10, Margin = new Thickness(0, 2, 0, 8) }, TextBlock.ForegroundProperty, "SetMutedFg"));
+
+            TextBox tb = new TextBox
+            {
+                Text = currentName,
+                FontSize = 12,
+                Padding = new Thickness(8, 6, 8, 6),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+            Program.BindRes(tb, TextBox.BackgroundProperty, "SetInputBg");
+            Program.BindRes(tb, TextBox.ForegroundProperty, "AppTextPrimary");
+            Program.BindRes(tb, TextBox.BorderBrushProperty, "SetBtnBorder");
+            tb.CaretBrush = HexBrush(accentColorHex);
+            st.Children.Add(tb);
+
+            StackPanel btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            Button btnReset = CreateStyledIconButton("Transparent", "Transparent", L("Orijinal ada dön", "Reset to original name"));
+            btnReset.Padding = new Thickness(9, 4, 9, 4);
+            btnReset.Margin = new Thickness(0, 0, 6, 0);
+            Program.BindRes(btnReset, Button.BackgroundProperty, "SetInputBg");
+            Program.BindRes(btnReset, Button.BorderBrushProperty, "SetBtnBorder");
+            btnReset.Content = Program.BindRes(new TextBlock { Text = L("Sıfırla", "Reset"), FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextMuted");
+
+            Button btnCancel = CreateStyledIconButton("Transparent", "Transparent", L("İptal", "Cancel"));
+            btnCancel.Padding = new Thickness(9, 4, 9, 4);
+            btnCancel.Margin = new Thickness(0, 0, 6, 0);
+            Program.BindRes(btnCancel, Button.BackgroundProperty, "SetBtnBg");
+            Program.BindRes(btnCancel, Button.BorderBrushProperty, "SetBtnBorder");
+            btnCancel.Content = Program.BindRes(new TextBlock { Text = L("İptal", "Cancel"), FontSize = 10.5 }, TextBlock.ForegroundProperty, "AppTextSecondary");
+
+            Button btnSave = CreateStyledIconButton("Transparent", "Transparent", L("Kaydet", "Save"));
+            btnSave.Padding = new Thickness(12, 4, 12, 4);
+            Program.BindRes(btnSave, Button.BackgroundProperty, "SetActiveBtnBg");
+            Program.BindRes(btnSave, Button.BorderBrushProperty, "SetAccentBorder");
+            btnSave.Content = Program.BindRes(new TextBlock { Text = L("Kaydet", "Save"), FontSize = 10.5, FontWeight = FontWeights.Bold }, TextBlock.ForegroundProperty, "AppTextPrimary");
+
+            Action commit = () =>
+            {
+                string val = (tb.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(val) || val == originalName) renamedWirelessDevices.Remove(idKey);
+                else renamedWirelessDevices[idKey] = val;
+                SaveSettings();
+                dlg.Close();
+                Task.Run(() => PollWirelessDevicesAsync(true));
+            };
+            btnSave.Click += (s, e) => commit();
+            btnReset.Click += (s, e) => { renamedWirelessDevices.Remove(idKey); SaveSettings(); dlg.Close(); Task.Run(() => PollWirelessDevicesAsync(true)); };
+            btnCancel.Click += (s, e) => dlg.Close();
+            tb.KeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Enter) { commit(); e.Handled = true; }
+                else if (e.Key == Key.Escape) { dlg.Close(); e.Handled = true; }
+            };
+
+            btns.Children.Add(btnReset);
+            btns.Children.Add(btnCancel);
+            btns.Children.Add(btnSave);
+            st.Children.Add(btns);
+            outer.Child = st;
+            dlg.Content = outer;
+            dlg.Loaded += (s, e) => { tb.Focus(); tb.SelectAll(); };
+            dlg.Show();
+        }
+
+        private void MoveTaskbarDeviceOrder(string idKey, int delta)
+        {
+            taskbarDeviceOrder.Clear();
+            for (int i = 0; i < latestTaskbarDevices.Count; i++) taskbarDeviceOrder.Add(latestTaskbarDevices[i].IdKey);
+            int idx = taskbarDeviceOrder.IndexOf(idKey);
+            if (idx < 0) return;
+            int target = idx + delta;
+            if (target < 0 || target >= taskbarDeviceOrder.Count) return;
+            string tmp = taskbarDeviceOrder[target];
+            taskbarDeviceOrder[target] = taskbarDeviceOrder[idx];
+            taskbarDeviceOrder[idx] = tmp;
+            SaveSettings();
+            Task.Run(() => PollWirelessDevicesAsync(false));
+        }
+
+        private void ShowTaskbarDeviceContextMenu(TaskbarDeviceItem d, FrameworkElement pillEl)
+        {
+            CloseTaskbarContextMenu();
+            if (pillEl == null) return;
+            Window ownerWin = Window.GetWindow(pillEl);
+            if (ownerWin == null) return;
+
+            Window menuWin = new Window
+            {
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                SizeToContent = SizeToContent.WidthAndHeight,
+                ResizeMode = ResizeMode.NoResize,
+                ShowInTaskbar = false,
+                Topmost = true,
+                FontFamily = new FontFamily("Segoe UI")
+            };
+            taskbarContextMenuWindow = menuWin;
+            menuWin.Deactivated += (s, e) => CloseTaskbarContextMenu();
+
+            Border card = Program.BindRes(new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(6),
+                MinWidth = 205
+            }, Border.BackgroundProperty, "SetWindowBg");
+            Program.BindRes(card, Border.BorderBrushProperty, "SetAccentBorder");
+
+            StackPanel sp = new StackPanel();
+            sp.Children.Add(Program.BindRes(new TextBlock
+            {
+                Text = d.Name,
+                FontSize = 10.5,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(8, 3, 8, 5),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxWidth = 195
+            }, TextBlock.ForegroundProperty, "AppTextPrimary"));
+
+            Action addSep = () =>
+            {
+                sp.Children.Add(Program.BindRes(new Border { Height = 1, Margin = new Thickness(6, 3, 6, 3) }, Border.BackgroundProperty, "AppDividerBg"));
+            };
+            Action<string, Action> addItem = (label, act) =>
+            {
+                Button b = new Button
+                {
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Cursor = Cursors.Hand
+                };
+                TextBlock tb = Program.BindRes(new TextBlock { Text = label, FontSize = 11 }, TextBlock.ForegroundProperty, "AppTextPrimary");
+                b.Content = tb;
+                b.MouseEnter += (s, e) => b.SetResourceReference(Button.BackgroundProperty, "SetBtnBg");
+                b.MouseLeave += (s, e) => b.Background = Brushes.Transparent;
+                b.Click += (s, e) => { CloseTaskbarContextMenu(); act(); };
+                sp.Children.Add(b);
+            };
+
+            addItem(L("🔄 Şimdi Yenile", "🔄 Refresh Now"), () => { Task.Run(() => PollWirelessDevicesAsync(true)); ShowToast(L("🔋 Cihaz şarjları yenileniyor...", "🔋 Refreshing device batteries...")); });
+            addItem(L("✏ Yeniden Adlandır...", "✏ Rename..."), () => ShowRenameWirelessDeviceDialog(d.IdKey, d.Name, d.RawName ?? d.Name));
+            if (latestTaskbarDevices.Count > 1)
+            {
+                int pos = -1;
+                for (int i = 0; i < latestTaskbarDevices.Count; i++) if (latestTaskbarDevices[i].IdKey == d.IdKey) { pos = i; break; }
+                if (pos > 0) addItem(L("⬅ Sola Taşı", "⬅ Move Left"), () => MoveTaskbarDeviceOrder(d.IdKey, -1));
+                if (pos >= 0 && pos < latestTaskbarDevices.Count - 1) addItem(L("➡ Sağa Taşı", "➡ Move Right"), () => MoveTaskbarDeviceOrder(d.IdKey, 1));
+            }
+            addItem(L("👁 Bu Cihazı Gizle", "👁 Hide This Device"), () =>
+            {
+                hiddenTaskbarDeviceKeys.Add(d.IdKey);
+                SaveSettings();
+                if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+                Task.Run(() => PollWirelessDevicesAsync(false));
+                ShowToast(d.Name + L(" görev çubuğundan gizlendi", " hidden from taskbar"));
+            });
+            addSep();
+            bool onSecondary = (ownerWin == secondaryTaskbarDevicesWindow);
+            string curStyle = onSecondary ? secondaryTaskbarBatteryStyle : taskbarBatteryStyle;
+            string nextStyle = curStyle == "Standard" ? "Compact" : (curStyle == "Compact" ? "Ring" : "Standard");
+            string nextStyleLbl = nextStyle == "Standard" ? L("Standart", "Standard") : (nextStyle == "Compact" ? L("Kompakt", "Compact") : L("Halka", "Ring"));
+            addItem(onSecondary ? (L("📐 2. Monitör Stili (", "📐 2nd Monitor Style (") + nextStyleLbl + ")") : (L("📐 Stil Değiştir (", "📐 Switch Style (") + nextStyleLbl + ")"), () =>
+            {
+                if (onSecondary) secondaryTaskbarBatteryStyle = nextStyle;
+                else taskbarBatteryStyle = nextStyle;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                RefreshTaskbarDevicesOverlayUi();
+                if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+            });
+            addItem(taskbarBatteryColors ? L("🎨 Renkli Pil: Açık → Kapat", "🎨 Status Colors: On → Off") : L("🎨 Renkli Pil: Kapalı → Aç", "🎨 Status Colors: Off → On"), () =>
+            {
+                taskbarBatteryColors = !taskbarBatteryColors;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                RefreshWirelessRowColors();
+                RefreshTaskbarDevicesOverlayUi();
+                if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+            });
+            addItem(showTaskbarOnSecondary ? L("🖥 2. Monitör: Açık → Kapat", "🖥 2nd Monitor: On → Off") : L("🖥 2. Monitör: Kapalı → Aç", "🖥 2nd Monitor: Off → On"), () =>
+            {
+                showTaskbarOnSecondary = !showTaskbarOnSecondary;
+                SaveSettings();
+                lastSecondaryTaskbarOverlayX = int.MinValue;
+                lastTaskbarDevicesSignature = "";
+                RefreshTaskbarDevicesOverlayUi();
+                if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+            });
+            addItem(showUnknownBatteryDevices ? L("🎮 Pil Bilgisiz Cihazlar: Açık → Kapat", "🎮 Unknown-Battery Devices: On → Off") : L("🎮 Pil Bilgisiz Cihazlar: Kapalı → Aç", "🎮 Unknown-Battery Devices: Off → On"), () =>
+            {
+                showUnknownBatteryDevices = !showUnknownBatteryDevices;
+                SaveSettings();
+                lastTaskbarDevicesSignature = "";
+                if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+                Task.Run(() => PollWirelessDevicesAsync(false));
+            });
+            if (showUnknownBatteryDevices)
+            {
+                addItem(showUnknownBatteryDot ? L("● Gösterge Noktası: Açık → Kapat", "● Status Dot: On → Off") : L("○ Gösterge Noktası: Kapalı → Aç", "○ Status Dot: Off → On"), () =>
+                {
+                    showUnknownBatteryDot = !showUnknownBatteryDot;
+                    SaveSettings();
+                    lastTaskbarDevicesSignature = "";
+                    RefreshTaskbarDevicesOverlayUi();
+                    if (refreshWirelessSettingsUiAction != null) refreshWirelessSettingsUiAction();
+                });
+            }
+            addSep();
+            addItem(L("⚙ Ayarları Aç", "⚙ Open Settings"), () => OpenSettingsWindow());
+
+            card.Child = sp;
+            menuWin.Content = card;
+
+            Point ptScreen = pillEl.PointToScreen(new Point(0, 0));
+            PresentationSource pSrc = PresentationSource.FromVisual(ownerWin);
+            double sx = 1.0, sy = 1.0;
+            if (pSrc != null && pSrc.CompositionTarget != null)
+            {
+                sx = pSrc.CompositionTarget.TransformToDevice.M11;
+                sy = pSrc.CompositionTarget.TransformToDevice.M22;
+            }
+            if (sx <= 0.1) sx = 1.0;
+            if (sy <= 0.1) sy = 1.0;
+
+            card.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            double estMw = card.DesiredSize.Width > 20 ? card.DesiredSize.Width : 225;
+            double estMh = card.DesiredSize.Height > 20 ? card.DesiredSize.Height : 320;
+
+            System.Windows.Forms.Screen scr = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)ptScreen.X, (int)ptScreen.Y));
+            IntPtr ownerHwnd = new WindowInteropHelper(ownerWin).Handle;
+            MonitorDdcNative.RECT barRect;
+            if (ownerHwnd == IntPtr.Zero || !GetWindowRect(ownerHwnd, out barRect))
+            {
+                Point bt = ownerWin.PointToScreen(new Point(0, 0));
+                barRect = new MonitorDdcNative.RECT { left = (int)bt.X, top = (int)bt.Y, right = (int)bt.X + 100, bottom = (int)(bt.Y + 40 * sy) };
+            }
+
+            Action<double, double> positionMenu = (wDip, hDip) =>
+            {
+                IntPtr mh = new WindowInteropHelper(menuWin).Handle;
+                double msx = sx, msy = sy;
+                if (mh != IntPtr.Zero)
+                {
+                    HwndSource mSrc = HwndSource.FromHwnd(mh);
+                    if (mSrc != null && mSrc.CompositionTarget != null)
+                    {
+                        msx = mSrc.CompositionTarget.TransformToDevice.M11;
+                        msy = mSrc.CompositionTarget.TransformToDevice.M22;
+                    }
+                }
+                if (msx <= 0.1) msx = 1.0;
+                if (msy <= 0.1) msy = 1.0;
+
+                int wPx = (int)Math.Ceiling(wDip * msx);
+                int hPx = (int)Math.Ceiling(hDip * msy);
+                int pxLeft = (int)Math.Round(ptScreen.X);
+                if (pxLeft + wPx > scr.WorkingArea.Right - 8) pxLeft = scr.WorkingArea.Right - wPx - 8;
+                if (pxLeft < scr.WorkingArea.Left + 8) pxLeft = scr.WorkingArea.Left + 8;
+
+                int pxTop = barRect.top - hPx - 6;
+                if (pxTop < scr.WorkingArea.Top + 8) pxTop = barRect.bottom + 6;
+                if (pxTop + hPx > scr.WorkingArea.Bottom - 8) pxTop = scr.WorkingArea.Bottom - hPx - 8;
+                if (pxTop < scr.WorkingArea.Top + 8) pxTop = scr.WorkingArea.Top + 8;
+
+                menuWin.Left = pxLeft / msx;
+                menuWin.Top = pxTop / msy;
+                if (mh != IntPtr.Zero) SetWindowPos(mh, HWND_TOPMOST, pxLeft, pxTop, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            };
+
+            positionMenu(estMw, estMh);
+            menuWin.SizeChanged += (s, e) =>
+            {
+                if (menuWin.IsVisible && menuWin.ActualWidth > 20 && menuWin.ActualHeight > 20)
+                    positionMenu(menuWin.ActualWidth, menuWin.ActualHeight);
+            };
+            menuWin.Show();
+            menuWin.UpdateLayout();
+            positionMenu(menuWin.ActualWidth > 20 ? menuWin.ActualWidth : estMw, menuWin.ActualHeight > 20 ? menuWin.ActualHeight : estMh);
+            menuWin.Activate();
+        }
+
+        private bool IsMonitorCoveredByFullscreenApp(IntPtr monHandle, IntPtr trayHwnd)
+        {
+            if (monHandle == IntPtr.Zero) return false;
+            System.Windows.Forms.Screen targetScr = null;
+            System.Windows.Forms.Screen[] all = System.Windows.Forms.Screen.AllScreens;
+            for (int i = 0; i < all.Length; i++)
+            {
+                System.Drawing.Point ctr = new System.Drawing.Point(all[i].Bounds.Left + all[i].Bounds.Width / 2, all[i].Bounds.Top + all[i].Bounds.Height / 2);
+                WIN32_POINT pt = new WIN32_POINT { X = ctr.X, Y = ctr.Y };
+                if (MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) == monHandle) { targetScr = all[i]; break; }
+            }
+            if (targetScr == null) targetScr = System.Windows.Forms.Screen.PrimaryScreen;
+            System.Drawing.Rectangle mBounds = targetScr.Bounds;
+
+            bool covered = false;
+            EnumWindows((w, lParam) =>
+            {
+                if (!IsWindowVisible(w) || IsIconic(w)) return true;
+                if (w == trayHwnd || w == cachedMainHwnd || w == cachedCalHwnd || w == cachedTimerHwnd || w == cachedTodoHwnd ||
+                    w == cachedTaskbarOverlayHwnd || w == cachedSecondaryTaskbarOverlayHwnd)
+                    return true;
+                uint pid = 0;
+                GetWindowThreadProcessId(w, out pid);
+                if (pid == ownProcessId) return true;
+
+                int cloaked = 0;
+                if (DwmGetWindowAttribute(w, DWMWA_CLOAKED, out cloaked, Marshal.SizeOf(typeof(int))) == 0 && cloaked != 0)
+                    return true;
+
+                zWalkClassBuilder.Length = 0;
+                GetClassName(w, zWalkClassBuilder, 64);
+                string cls = zWalkClassBuilder.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" ||
+                    cls == "NotifyIconOverflowWindow" || cls == "TopLevelWindowForOverflowXamlIsland" || cls == "Windows.UI.Core.CoreWindow")
+                    return true;
+
+                if (MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != monHandle) return true;
+                MonitorDdcNative.RECT r;
+                if (GetWindowRect(w, out r) &&
+                    r.left <= mBounds.Left + 2 && r.top <= mBounds.Top + 2 &&
+                    r.right >= mBounds.Right - 2 && r.bottom >= mBounds.Bottom - 2)
+                {
+                    covered = true;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return covered;
+        }
+
+        private bool IsTaskbarAutoHiddenAndConcealed(MonitorDdcNative.RECT trayRect, IntPtr monHandle)
+        {
+            try
+            {
+                APPBARDATA abd = new APPBARDATA { cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA)) };
+                uint st = (uint)SHAppBarMessage(ABM_GETSTATE, ref abd);
+                if ((st & ABS_AUTOHIDE) == 0) return false;
+
+                System.Windows.Forms.Screen targetScr = System.Windows.Forms.Screen.PrimaryScreen;
+                System.Windows.Forms.Screen[] all = System.Windows.Forms.Screen.AllScreens;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    WIN32_POINT pt = new WIN32_POINT { X = all[i].Bounds.Left + all[i].Bounds.Width / 2, Y = all[i].Bounds.Top + all[i].Bounds.Height / 2 };
+                    if (MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) == monHandle) { targetScr = all[i]; break; }
+                }
+                System.Drawing.Rectangle mb = targetScr.Bounds;
+                int interTop = Math.Max(trayRect.top, mb.Top);
+                int interBottom = Math.Min(trayRect.bottom, mb.Bottom);
+                int interLeft = Math.Max(trayRect.left, mb.Left);
+                int interRight = Math.Min(trayRect.right, mb.Right);
+                int visH = interBottom - interTop;
+                int visW = interRight - interLeft;
+                return (visH < 18 || visW < 40);
+            }
+            catch { return false; }
+        }
+
+        private double GetTaskbarDpiScale(IntPtr trayHwnd, Window winFallback)
+        {
+            try
+            {
+                uint dpi = GetDpiForWindow(trayHwnd);
+                if (dpi >= 96 && dpi <= 480) return dpi / 96.0;
+            }
+            catch { }
+            PresentationSource src = PresentationSource.FromVisual(winFallback) ?? PresentationSource.FromVisual(this);
+            if (src != null && src.CompositionTarget != null && src.CompositionTarget.TransformToDevice.M11 > 0.1)
+                return src.CompositionTarget.TransformToDevice.M11;
+            return 1.0;
+        }
+
+        private void PositionTaskbarOverlayOnBar(
+            Window win,
+            ref IntPtr cachedHwnd,
+            IntPtr trayHwnd,
+            bool isSecondary,
+            ref int lastX,
+            ref int lastY,
+            ref int lastW,
+            ref bool hiddenByFullscreen)
+        {
+            if (win == null) return;
+            IntPtr h = cachedHwnd != IntPtr.Zero ? cachedHwnd : new WindowInteropHelper(win).Handle;
             if (h == IntPtr.Zero) return;
-            cachedTaskbarOverlayHwnd = h;
+            cachedHwnd = h;
 
-            if (!showTaskbarDevices || latestTaskbarDevices.Count == 0)
+            if (!showTaskbarDevices || latestTaskbarDevices.Count == 0 || trayHwnd == IntPtr.Zero || !IsWindowVisible(trayHwnd))
             {
-                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-                return;
-            }
-
-            IntPtr shellTray = FindWindow("Shell_TrayWnd", null);
-            if (shellTray == IntPtr.Zero || !IsWindowVisible(shellTray))
-            {
-                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-                return;
-            }
-
-            IntPtr fg = GetForegroundWindow();
-            if (IsForegroundFullscreenOnPrimary(fg, shellTray))
-            {
-                taskbarOverlayHiddenByFullscreen = true;
                 if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
                 return;
             }
 
             MonitorDdcNative.RECT trayRect;
-            if (!GetWindowRect(shellTray, out trayRect) || (trayRect.bottom - trayRect.top) <= 8) return;
-
-            double scaleX = 1.0, scaleY = 1.0;
-            PresentationSource src = PresentationSource.FromVisual(taskbarDevicesWindow) ?? PresentationSource.FromVisual(this);
-            if (src != null && src.CompositionTarget != null)
+            if (!GetWindowRect(trayHwnd, out trayRect) || (trayRect.bottom - trayRect.top) <= 8) return;
+            // Skip vertical taskbars cleanly
+            if ((trayRect.bottom - trayRect.top) > (trayRect.right - trayRect.left))
             {
-                scaleX = src.CompositionTarget.TransformToDevice.M11;
-                scaleY = src.CompositionTarget.TransformToDevice.M22;
-            }
-            if (scaleX <= 0.1) scaleX = 1.0;
-            if (scaleY <= 0.1) scaleY = 1.0;
-
-            if (!taskbarDevicesWindow.IsVisible)
-                taskbarDevicesWindow.Show();
-
-            double targetDipH = Math.Max(28.0, (trayRect.bottom - trayRect.top) / scaleY);
-            if (taskbarDevicesPanel != null)
-                taskbarDevicesPanel.Measure(new Size(double.PositiveInfinity, targetDipH));
-            double desiredW = taskbarDevicesPanel != null ? taskbarDevicesPanel.DesiredSize.Width + 6.0 : 80.0;
-            double targetDipW = Math.Max(28.0, Math.Ceiling(desiredW));
-            if (Math.Abs(taskbarDevicesWindow.Width - targetDipW) > 0.5 || Math.Abs(taskbarDevicesWindow.Height - targetDipH) > 0.5)
-            {
-                taskbarDevicesWindow.Width = targetDipW;
-                taskbarDevicesWindow.Height = targetDipH;
-                taskbarDevicesWindow.UpdateLayout();
+                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+                return;
             }
 
-            int overlayPhysW = Math.Max(28, (int)Math.Ceiling(targetDipW * scaleX));
+            IntPtr monHandle = MonitorFromWindow(trayHwnd, MONITOR_DEFAULTTONEAREST);
+            if (IsTaskbarAutoHiddenAndConcealed(trayRect, monHandle))
+            {
+                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+                return;
+            }
+
+            if (IsMonitorCoveredByFullscreenApp(monHandle, trayHwnd))
+            {
+                hiddenByFullscreen = true;
+                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+                return;
+            }
+
+            double scale = GetTaskbarDpiScale(trayHwnd, win);
+            if (!win.IsVisible) win.Show();
+
+            double targetDipH = Math.Max(28.0, (trayRect.bottom - trayRect.top) / scale);
+            double targetDipW = Math.Max(28.0, isSecondary ? cachedSecondaryTaskbarDesiredDipW : cachedTaskbarDesiredDipW);
+            if (Math.Abs(win.Width - targetDipW) > 0.5 || Math.Abs(win.Height - targetDipH) > 0.5)
+            {
+                win.Width = targetDipW;
+                win.Height = targetDipH;
+                win.UpdateLayout();
+            }
+
+            int overlayPhysW = Math.Max(28, (int)Math.Ceiling(targetDipW * scale));
             int overlayPhysH = Math.Max(24, trayRect.bottom - trayRect.top);
 
             int x;
-            IntPtr notifyWnd = FindWindowEx(shellTray, IntPtr.Zero, "TrayNotifyWnd", null);
-            MonitorDdcNative.RECT notifyRect;
-            if (notifyWnd != IntPtr.Zero && GetWindowRect(notifyWnd, out notifyRect) &&
-                notifyRect.right > notifyRect.left && notifyRect.left > trayRect.left + 80)
+            if (!isSecondary)
             {
-                x = notifyRect.left - overlayPhysW - 4;
+                IntPtr notifyWnd = FindWindowEx(trayHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+                MonitorDdcNative.RECT notifyRect;
+                if (notifyWnd != IntPtr.Zero && GetWindowRect(notifyWnd, out notifyRect) &&
+                    notifyRect.right > notifyRect.left && notifyRect.left > trayRect.left + 80)
+                {
+                    x = notifyRect.left - overlayPhysW - 4;
+                }
+                else
+                {
+                    x = trayRect.right - overlayPhysW - (int)Math.Round(240 * scale);
+                }
             }
             else
             {
-                x = trayRect.right - overlayPhysW - (int)Math.Round(240 * scaleX);
+                IntPtr secNotify = FindWindowEx(trayHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+                MonitorDdcNative.RECT secNotifyRect;
+                if (secNotify != IntPtr.Zero && GetWindowRect(secNotify, out secNotifyRect) &&
+                    secNotifyRect.right > secNotifyRect.left && secNotifyRect.left > trayRect.left + 60)
+                {
+                    x = secNotifyRect.left - overlayPhysW - 4;
+                }
+                else
+                {
+                    IntPtr clockWnd = FindWindowEx(trayHwnd, IntPtr.Zero, "ClockButton", null);
+                    if (clockWnd == IntPtr.Zero) clockWnd = FindWindowEx(trayHwnd, IntPtr.Zero, "TrayClockWClass", null);
+                    MonitorDdcNative.RECT clockRect;
+                    if (clockWnd != IntPtr.Zero && GetWindowRect(clockWnd, out clockRect) &&
+                        clockRect.right > clockRect.left && clockRect.left > trayRect.left + 60)
+                    {
+                        x = clockRect.left - overlayPhysW - 8;
+                    }
+                    else
+                    {
+                        x = trayRect.right - overlayPhysW - (int)Math.Round(160 * scale);
+                    }
+                }
             }
+
+            int activeOffsetX = isSecondary ? secondaryTaskbarOffsetX : taskbarOffsetX;
+            x += (int)Math.Round(activeOffsetX * scale);
             if (x < trayRect.left + 8) x = trayRect.left + 8;
             if (x + overlayPhysW > trayRect.right - 8) x = Math.Max(trayRect.left + 8, trayRect.right - overlayPhysW - 8);
             int y = trayRect.top;
 
-            bool needsReposition = taskbarOverlayHiddenByFullscreen || !IsWindowVisible(h) ||
-                Math.Abs(overlayPhysW - lastTaskbarOverlayW) > 2 ||
-                Math.Abs(x - lastTaskbarOverlayX) > 2 || Math.Abs(y - lastTaskbarOverlayY) > 2 ||
-                IsWindowStrictlyAbove(shellTray, h);
+            bool needsReposition = hiddenByFullscreen || !IsWindowVisible(h) ||
+                Math.Abs(overlayPhysW - lastW) > 2 ||
+                Math.Abs(x - lastX) > 2 || Math.Abs(y - lastY) > 2 ||
+                IsWindowStrictlyAbove(trayHwnd, h);
 
             if (needsReposition)
             {
-                taskbarOverlayHiddenByFullscreen = false;
-                lastTaskbarOverlayX = x;
-                lastTaskbarOverlayY = y;
-                lastTaskbarOverlayW = overlayPhysW;
+                hiddenByFullscreen = false;
+                lastX = x;
+                lastY = y;
+                lastW = overlayPhysW;
                 SetWindowPos(h, HWND_TOPMOST, x, y, overlayPhysW, overlayPhysH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        }
+
+        private void UpdateTaskbarDevicesOverlayState()
+        {
+            if (taskbarDevicesWindow == null) return;
+
+            IntPtr shellTray = FindWindow("Shell_TrayWnd", null);
+            PositionTaskbarOverlayOnBar(
+                taskbarDevicesWindow,
+                ref cachedTaskbarOverlayHwnd,
+                shellTray,
+                false,
+                ref lastTaskbarOverlayX,
+                ref lastTaskbarOverlayY,
+                ref lastTaskbarOverlayW,
+                ref taskbarOverlayHiddenByFullscreen);
+
+            bool wantSecondary = showTaskbarDevices && showTaskbarOnSecondary && latestTaskbarDevices.Count > 0 && System.Windows.Forms.Screen.AllScreens.Length > 1;
+            if (wantSecondary)
+            {
+                EnsureSecondaryTaskbarOverlayInitialized();
+                IntPtr secTray = FindWindow("Shell_SecondaryTrayWnd", null);
+                PositionTaskbarOverlayOnBar(
+                    secondaryTaskbarDevicesWindow,
+                    ref cachedSecondaryTaskbarOverlayHwnd,
+                    secTray,
+                    true,
+                    ref lastSecondaryTaskbarOverlayX,
+                    ref lastSecondaryTaskbarOverlayY,
+                    ref lastSecondaryTaskbarOverlayW,
+                    ref secondaryTaskbarOverlayHiddenByFullscreen);
+            }
+            else if (cachedSecondaryTaskbarOverlayHwnd != IntPtr.Zero && IsWindowVisible(cachedSecondaryTaskbarOverlayHwnd))
+            {
+                ShowWindow(cachedSecondaryTaskbarOverlayHwnd, SW_HIDE);
             }
         }
 

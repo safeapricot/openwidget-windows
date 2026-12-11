@@ -3,3 +3,6 @@ settings.cfg
 *.pdb
 *.user
 *.jit.profile
+
+# Local Antigravity workspace instructions
+GEMINI.md
